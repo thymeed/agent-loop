@@ -36,7 +36,8 @@ Needs Ollama (with the models above pulled) and Docker running.
 .\.venv\Scripts\python.exe loop.py tasks/fizzbuzz.yaml   # your own task (see below)
 .\.venv\Scripts\python.exe loop.py --cap --resume stop   # force the cap, then end as capped (not an owner stop)
 .\.venv\Scripts\python.exe loop.py --max-pauses 1        # pause once and exit
-.\.venv\Scripts\python.exe -m pytest _smoke_test.py -q   # tests: fake models, no Ollama; Docker tests run if Docker is up
+.\.venv\Scripts\python.exe -m pytest _smoke_test.py -q   # tests: fake models, no Ollama; needs Docker running
+$env:AGENT_LOOP_SKIP_DOCKER=1; .\.venv\Scripts\python.exe -m pytest _smoke_test.py -q   # same, skipping the Docker tests
 node jstests\logic.test.js                               # the dashboard page's logic (needs Node)
 ```
 
