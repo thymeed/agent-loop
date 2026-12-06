@@ -203,7 +203,8 @@ def preflight() -> None:
     if "://" not in host:
         host = "http://" + host
     try:
-        tags = httpx.get(f"{host}/api/tags", timeout=5).json()
+        # trust_env=False: Ollama is on this machine, so an HTTP_PROXY/ALL_PROXY must not see this request.
+        tags = httpx.get(f"{host}/api/tags", timeout=5, trust_env=False).json()
     except (httpx.HTTPError, ValueError) as exc:
         raise SystemExit(f"Ollama is not reachable at {host} ({type(exc).__name__}); start it first")
     missing = missing_models(CONFIG["models"], tags)

@@ -145,7 +145,10 @@ def make_llm(spec: str, options: dict | None = None):
     if provider == "ollama":
         from langchain_ollama import ChatOllama
         # Ollama's default context is small and silently truncates long prompts.
-        return ChatOllama(model=model, num_ctx=CONFIG["num_ctx"], **(options or {}))
+        # trust_env=False: Ollama runs on this machine, so an HTTP_PROXY/ALL_PROXY in the environment
+        # must not carry prompts and code elsewhere (httpx follows those variables by default).
+        return ChatOllama(model=model, num_ctx=CONFIG["num_ctx"], client_kwargs={"trust_env": False},
+                          **(options or {}))
     if provider == "openai":
         # An OpenAI-compatible server on this machine, e.g. "openai:model@http://127.0.0.1:8080/v1".
         if options:  # the per-role options are Ollama's; load_config refuses them here, and so does this

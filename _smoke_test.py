@@ -3491,6 +3491,47 @@ def test_openai_client_ignores_proxies_from_the_environment():
         assert getattr(getattr(transport, "_pool", None), "_proxy_url", None) is None, "a proxy would receive the prompts"
 
 
+def test_ollama_client_ignores_proxies_from_the_environment():
+    """Prompts and code go to the local Ollama and nowhere else, even when the shell sets a proxy.
+    Fails on a client built without trust_env=False: httpx then picks the proxy up from the environment."""
+    import httpx
+    from agent_loop import config
+    proxy = "http://10.9.9.9:3128"
+    env = {k: proxy for k in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy")}
+    with mock.patch.dict(os.environ, env):
+        os.environ.pop("NO_PROXY", None)
+        os.environ.pop("no_proxy", None)
+        llm = config.make_llm("ollama:x:1b", {"temperature": 0.1})
+    url = httpx.URL("http://127.0.0.1:11434")
+    for client in (llm._client._client, llm._async_client._client):
+        transport = client._transport_for_url(url)
+        assert hasattr(transport, "_pool"), "httpx changed its internals: update this check"
+        assert getattr(transport._pool, "_proxy_url", None) is None, "a proxy would receive the prompts"
+
+
+def test_eval_preflight_ignores_proxies_from_the_environment():
+    """The model-availability check talks to the local Ollama; a proxy in the environment must not see it.
+    Fails when preflight() calls httpx.get without trust_env=False."""
+    import httpx
+    seen = []
+
+    def get_like_httpx(url, **kwargs):
+        # what httpx.get would do with these arguments: build a client and pick the transport for the URL
+        with httpx.Client(trust_env=kwargs.get("trust_env", True)) as client:
+            transport = client._transport_for_url(httpx.URL(url))
+            assert hasattr(transport, "_pool"), "httpx changed its internals: update this check"
+            seen.append(getattr(transport._pool, "_proxy_url", None))
+        return mock.Mock(json=lambda: {"models": [{"name": m} for m in ("gemma3:4b", "qwen2.5-coder:7b", "qwen3:8b")]})
+
+    proxy = "http://10.9.9.9:3128"
+    env = {k: proxy for k in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy")}
+    with mock.patch.dict(os.environ, env), mock.patch.object(evals.httpx, "get", get_like_httpx):
+        os.environ.pop("NO_PROXY", None)
+        os.environ.pop("no_proxy", None)
+        evals.preflight()
+    assert seen == [None], f"a proxy would receive the request: {seen}"
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for fn in tests:
