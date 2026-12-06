@@ -155,6 +155,23 @@ def test_whole_reply_stop_and_accept_end_run():
         assert graph_mod.graph.get_state({"configurable": {"thread_id": thread}}).next == ()
 
 
+def test_dict_without_source_flag_is_owner_stop():
+    """A dict without source:'flag' is treated as an owner reply, not an automatic stop."""
+    worker, _ = install()
+    nodes, state = drive("dict-no-flag", resume={"text": "stop"})
+    assert state.values["outcome"].startswith("stopped by owner"), state.values
+    assert "capped" not in state.values["outcome"], state.values
+
+
+def test_resume_accept_gets_its_own_label():
+    """--resume accept is not 'accepted by owner'; it gets its own label."""
+    worker, _ = install()
+    # drive() passes resume verbatim; the real --resume path returns {"text":..., "source":"flag"}
+    nodes, state = drive("resume-accept", resume={"text": "accept", "source": "flag"})
+    assert state.values["outcome"].startswith("accepted by `--resume`"), state.values
+    assert "accepted by owner" not in state.values["outcome"], state.values
+
+
 def test_stop_does_not_add_a_lap():
     worker, reviewer = install()
     nodes, state = drive("stop-once", resume="stop")
