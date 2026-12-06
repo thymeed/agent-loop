@@ -87,3 +87,6 @@ or switching the worker to qwen3:8b did not help either. With 10 attempts per va
 attempt is noise (the table's own note: one flip moves a variant 10 points). The likely limit is the model
 size (4B lead, 7B coder), but this experiment did not test that directly. Not pinned on purpose: csvrow
 quoting cases the task text does not decide (a quote inside an unwrapped field, text after a closing quote).
+
+Correction note, 2026-12-05: the qwen3-worker mean above (53 s) should read 52 s. Its report's per-attempt
+times average 52.47 s. No outcome changes.

@@ -92,7 +92,13 @@ What it shows, and what it does not:
 
 - The saving is almost all one task. `csvrow` escalations took 233 s with default thinking and
   7 s with it off, and none rescued anything in any variant: 0 of 15 `csvrow` attempts passed
-  (0 of 3 in the earlier baseline too). That task is beyond both models here.
+  (0 of 3 in the earlier baseline too). That task was beyond both models in these runs.
+  Later note (2026-10-30): `csvrow` is rarely solved, not never. With stricter tests (11 instead
+  of 6), the control passed 1 of 10 (re-scored from saved code) and the path variant 1 of 10.
+  The real passes (control attempt 9, path attempt 2) were approved on the first lap, with no
+  escalation. Control attempt 10 was also approved under the 6 tests but has a quoting bug.
+  Across the 2026-10-30 `csvrow` runs, escalation (`qwen3:8b`) rescued no attempt. See
+  "csvrow findings (2026-10-30)" below.
 - On `slugify` and `intervals`, thinking off rescued as many attempts as the other settings
   (2, 1 and 0 rescues for off, default and capped). Those counts are tiny: no evidence that
   thinking helps, not proof that it does not.
@@ -114,6 +120,57 @@ will collect it in CI.
 
 Every run prints token usage per node (with call counts) from
 `response.usage_metadata`, summed across retries.
+
+### csvrow findings (2026-10-30)
+
+Question: is `csvrow` unsolved because of the prompt or because of the models? Four variants ran
+one after another on `csvrow` only, 10 attempts each, with the same models and `config.yaml`
+unless stated below. The control ran first, under the original 6 tests, and was re-scored; the
+other three ran later on the 11 tests. The pre-registered design is in `experiments/csvrow-design.md`.
+
+The four variants:
+
+- control: no change.
+- path: the file-block example in the worker prompt uses a real project path (`csvrow/parse.py`)
+  instead of `pkg/module.py`.
+- no-plan: the worker gets the task and tests with no lead plan.
+- qwen3-worker: the worker is `qwen3:8b` with reasoning off.
+
+The rule was fixed before running. A variant is a candidate only if it passes at least 6 more
+attempts out of 10 than the control. At 2 or fewer more, it is dropped. At 3 to 5 more, it is
+repeated for 10 more attempts each and decided on the combined 20.
+
+Two changes were made before any run. The fourth variant was first `plan-only`, then replaced by
+`no-plan`, because the lead's prompt already says "No code, no preamble". The csvrow tests were
+extended from 6 to 11 after control attempt #10 passed with a doubled-quote bug (`"a"",b"` came
+back split). The control was then re-scored from its saved code, with no new model runs.
+
+| Variant | Passes /10 | d | Mean s | Errors | Outcome |
+|---------|------------|---|--------|--------|---------|
+| control (re-scored) | 1 | - | 29 | 0 | - |
+| path | 1 | 0 | 32 | 0 | dropped |
+| no-plan | 0 | -1 | 27 | 0 | dropped |
+| qwen3-worker | 0 | -1 | 52 | 0 | dropped |
+
+The control's original report, made under 6 tests, says 2/10. Failed attempts ended at the
+rejection cap. The control's original report calls those stops "stopped by owner".
+
+The secondary measure (first worker reply applied at least one file block) was 9/10 for control,
+and 10/10 for path, no-plan and qwen3-worker. The stray `pkg/csvrow/parse.py` write that the
+example path invites happened in 3/10 control attempts, 0/10 path, 0/10 no-plan and 2/10
+qwen3-worker attempts. The control's mean time comes from its original run.
+
+What it shows, and what it does not:
+
+- The results are preliminary: 10 attempts per variant, one task, one machine. One flipped
+  attempt is 10 points.
+- No variant was shown to help, so all three were dropped. Nothing changed in the defaults.
+- Moving the example path removed the stray-file writes but not the low pass rate. Dropping the
+  plan, or switching the worker to `qwen3:8b`, did not help either.
+- Model size is a likely limit (a 4B lead and a 7B coder). This was not tested directly.
+- The raw reports are in `runs/evals/`, which is not committed, so readers cannot check these
+  numbers from the repository. The design file `experiments/csvrow-design.md` is the committed
+  record.
 
 ## Your own tasks
 
