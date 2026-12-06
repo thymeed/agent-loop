@@ -2766,6 +2766,46 @@ def test_model_options_are_whitelisted_and_type_checked():
         raise AssertionError(body)
 
 
+def test_a_patch_can_clear_a_roles_model_options_with_null():
+    import pathlib, tempfile
+    from agent_loop import config
+    tmp = pathlib.Path(tempfile.mkdtemp())
+    base = _cfg(tmp, "base.yaml", NL.join([
+        "models:", "  escalation: ollama:qwen3:8b", "  worker: ollama:qwen2.5-coder:7b",
+        "model_options:", "  escalation:", "    reasoning: false", ""]))
+    openai = "models:" + NL + "  escalation: openai:m@http://127.0.0.1:8080/v1" + NL
+    clear = _cfg(tmp, "clear.yaml", "model_options:" + NL + "  escalation: null" + NL)
+    cleared = config.load_config(base, env={"AGENT_LOOP_CONFIG": str(clear)})
+    assert "escalation" not in cleared["model_options"], "null removes the role's options"
+    both = _cfg(tmp, "both.yaml", openai + "model_options:" + NL + "  escalation: null" + NL)
+    moved = config.load_config(base, env={"AGENT_LOOP_CONFIG": str(both)})
+    assert moved["models"]["escalation"].startswith("openai:") and moved["model_options"] == {}
+    # without the clear, the openai: role still refuses the base's ollama options
+    only = _cfg(tmp, "only.yaml", openai)
+    try:
+        config.load_config(base, env={"AGENT_LOOP_CONFIG": str(only)})
+    except ValueError as exc:
+        assert "only supported for ollama models" in str(exc), exc
+    else:
+        raise AssertionError("options on an openai: role were accepted")
+    # a misspelled role must fail, not load as a silent no-op that measures the control
+    typo = _cfg(tmp, "typo.yaml", "model_options:" + NL + "  escalaton: null" + NL)
+    try:
+        config.load_config(base, env={"AGENT_LOOP_CONFIG": str(typo)})
+    except ValueError as exc:
+        assert "'escalaton'" in str(exc) and "has no model" in str(exc), exc
+    else:
+        raise AssertionError("null for a role with no model was accepted")
+    # anything else that is not a mapping is still an error
+    nope =_cfg(tmp, "nope.yaml", "model_options:" + NL + "  escalation: nope" + NL)
+    try:
+        config.load_config(base, env={"AGENT_LOOP_CONFIG": str(nope)})
+    except ValueError as exc:
+        assert "must be a mapping" in str(exc), exc
+    else:
+        raise AssertionError("a string was accepted as options")
+
+
 def test_an_experiment_patch_layers_over_the_real_config_key_by_key():
     import pathlib, tempfile
     from agent_loop import config

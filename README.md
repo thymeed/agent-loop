@@ -41,6 +41,8 @@ written `openai:<model>@http://127.0.0.1:<port>/v1`. This needs one extra packag
 Only `127.0.0.1` and `[::1]` over plain `http` are accepted (not `localhost`, no credentials in the address),
 and the client ignores proxy settings in the environment, so it sends prompts and code only to this machine.
 `model_options` are Ollama's and are refused for these roles. Example: `experiments/csvrow-bigger-worker.yaml`.
+A role that already has options in `config.yaml` (the escalation role does) also needs `model_options: {escalation: null}`
+in the patch, which clears them. A null for a role that has no model is an error, so a misspelled role name cannot pass silently.
 
 ## Run
 
@@ -265,7 +267,9 @@ harness checks first).
   model's own thinking), `think-off` and `think-capped`. In PowerShell:
   `$env:AGENT_LOOP_CONFIG = "experiments\think-off.yaml"`. A patch cannot turn the sandbox off or
   use an unknown option. Per-role `model_options` allow `reasoning`, `num_predict` and
-  `temperature` only; a thinking model's reasoning is stripped from its answer before use.
+  `temperature` only (`model_options: {escalation: null}` in a patch clears that role's options, needed
+  when a patch moves the role to an `openai:` model; a null for a role with no model is an error);
+  a thinking model's reasoning is stripped from its answer before use.
   A patch may also set `prompt_variants` (`real_path_example`, `no_plan`), which switch on prompt
   changes for experiments; an unknown name is an error, and the default is none.
 - **Fixtures are frozen on purpose.** `evals/projects/slugify` is a copy of `projects/slugify_demo`

@@ -69,6 +69,11 @@ def _layer(cfg: dict, source: Path) -> None:
     loaded = dict(loaded)
     cfg["models"].update(loaded.pop("models", None) or {})
     for role, options in (loaded.pop("model_options", None) or {}).items():
+        if options is None:  # null clears the role's options (a patch cannot delete a key otherwise)
+            if role not in cfg["models"]:  # a typo must not load as a silent no-op
+                raise ValueError(f"model_options for {role!r}, which has no model")
+            cfg["model_options"].pop(role, None)
+            continue
         if not isinstance(options, dict):
             raise ValueError(f"model_options for {role!r} must be a mapping")
         cfg["model_options"].setdefault(role, {}).update(options)  # key by key, per role
