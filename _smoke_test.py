@@ -490,6 +490,105 @@ def test_no_escalation_without_a_configured_model():
     assert "escalate" not in nodes, nodes
 
 
+def test_escalation_to_a_non_ollama_model_unloads_ollama_before_the_call():
+    events = []
+
+    class Recorder:
+        def invoke(self, _msg):
+            events.append("call")
+            return SimpleNamespace(content=GOOD, usage_metadata={"input_tokens": 1, "output_tokens": 1, "total_tokens": 2})
+
+    state = {"task": "is_palindrome", "plan": "1. Do it"}
+    saved = agent_nodes.MODELS.get("escalation")
+    try:
+        agent_nodes.MODELS["escalation"] = Recorder()
+        with mock.patch.dict(agent_nodes.CONFIG["models"], {"escalation": "openai:big@http://127.0.0.1:8080/v1"}), \
+                mock.patch.object(agent_nodes, "unload_ollama_models", lambda: events.append("unload") or []):
+            agent_nodes.escalate(state)
+        assert events == ["unload", "call"], events  # the VRAM is freed before the big model starts
+
+        events.clear()  # an Ollama escalation model shares Ollama with the others: nothing to unload
+        with mock.patch.dict(agent_nodes.CONFIG["models"], {"escalation": "ollama:qwen3:8b"}), \
+                mock.patch.object(agent_nodes, "unload_ollama_models", lambda: events.append("unload") or []):
+            agent_nodes.escalate(state)
+        assert events == ["call"], events
+    finally:
+        if saved is None:
+            agent_nodes.MODELS.pop("escalation", None)
+        else:
+            agent_nodes.MODELS["escalation"] = saved
+
+
+def _fake_ollama(loaded, seen):
+    """A tiny Ollama on 127.0.0.1: /api/ps lists `loaded`; every POST body is appended to `seen`."""
+    import http.server
+    import json
+    import threading
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def _reply(self, body):
+            data = json.dumps(body).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self):
+            seen.append(("GET", self.path, None))
+            self._reply({"models": [{"name": n} for n in loaded]})
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            seen.append(("POST", self.path, body))
+            self._reply({"done": True})
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def test_unload_ollama_models_asks_ollama_to_drop_each_loaded_model():
+    import httpx
+    from agent_loop import config
+    seen = []
+    server = _fake_ollama(["qwen2.5-coder:7b", "gemma3:4b"], seen)
+    try:
+        host = f"http://127.0.0.1:{server.server_port}"
+        with mock.patch.dict(os.environ, {"OLLAMA_HOST": host}):
+            assert config.unload_ollama_models() == ["qwen2.5-coder:7b", "gemma3:4b"]
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert seen[0][:2] == ("GET", "/api/ps"), seen
+    assert [(m, p, b) for m, p, b in seen[1:]] == [
+        ("POST", "/api/generate", {"model": "qwen2.5-coder:7b", "keep_alive": 0}),
+        ("POST", "/api/generate", {"model": "gemma3:4b", "keep_alive": 0})], seen
+
+    # nothing loaded: only the listing is asked
+    seen.clear()
+    server = _fake_ollama([], seen)
+    try:
+        with mock.patch.dict(os.environ, {"OLLAMA_HOST": f"127.0.0.1:{server.server_port}"}):  # no scheme
+            assert config.unload_ollama_models() == []
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert [m for m, _, _ in seen] == ["GET"], seen
+
+    # Ollama is down: no error, nothing unloaded
+    with mock.patch.dict(os.environ, {"OLLAMA_HOST": "http://127.0.0.1:9"}):
+        assert config.unload_ollama_models() == []
+
+    # an Ollama that is not on this machine is never asked
+    def refuse(*args, **kwargs):
+        raise AssertionError("a request was made for a non-local Ollama")
+    with mock.patch.dict(os.environ, {"OLLAMA_HOST": "http://192.0.2.1:11434"}), mock.patch.object(httpx, "Client", refuse):
+        assert config.unload_ollama_models() == []
+
+
 def _project(tmp, files):
     for name, text in files.items():
         f = tmp / name

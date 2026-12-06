@@ -8,7 +8,7 @@ from langgraph.types import interrupt
 
 from . import research, sandbox, trace, workspace
 from .checks import TESTS, extract_code, run_tests
-from .config import CONFIG, make_llm
+from .config import CONFIG, make_llm, unload_ollama_models
 from .state import State, usage
 
 MAX_REJECTIONS = CONFIG["max_rejections"]
@@ -166,6 +166,8 @@ def worker(s: State):
 
 def escalate(s: State):
     """One attempt by the stronger model at the cap; its tokens are reported separately."""
+    if CONFIG["models"].get("escalation", "ollama:").partition(":")[0] != "ollama":
+        unload_ollama_models()  # a server on this GPU needs the VRAM the idle Ollama models hold
     resp = trace.llm_call("escalation", MODELS["escalation"], _worker_prompt(s))
     return {"work": answer_text(resp), "escalated": True, "tokens": {"escalate": usage(resp)}}
 
