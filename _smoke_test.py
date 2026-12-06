@@ -42,6 +42,13 @@ from agent_loop.tasks import Task, load_task
 
 NL = chr(10)
 checks.SANDBOX = "local"  # offline suite never needs Docker
+# Test-only hang guard, in seconds. It replaces the product's time limits and the suite's own
+# waits, so a slow machine does not fail a test; it only stops something that is truly stuck.
+# So in this suite checks.TEST_TIMEOUT (shipped: 15) and CONFIG["project_test_timeout"] (shipped:
+# 120) are overridden: a test must not read them expecting the shipped values.
+HANG_GUARD = 300
+checks.TEST_TIMEOUT = HANG_GUARD
+checks.CONFIG["project_test_timeout"] = HANG_GUARD
 
 GOOD = """```python
 def is_palindrome(s):
@@ -540,6 +547,15 @@ def test_apply_blocks_rejects_symlink_escape():
     assert not (outside / "pwn.py").exists()
 
 
+def _assert_git_applies(patch_path, folder):
+    """`git apply --check` as outside any repository. Scratch folders sit inside this one, where git
+    skips the paths of a `diff --git` patch (what this tool writes) and exits 0 whatever it says."""
+    env = {**os.environ, "GIT_CEILING_DIRECTORIES": folder.resolve().parent.as_posix()}
+    check = subprocess.run(["git", "-c", "core.autocrlf=false", "apply", "--check", "--verbose", str(patch_path)],
+                           cwd=folder, env=env, capture_output=True, text=True)
+    assert check.returncode == 0 and "Skipped" not in check.stderr, check.stderr
+
+
 def test_context_and_patch():
     import pathlib, tempfile
     root = pathlib.Path(tempfile.mkdtemp())
@@ -564,9 +580,7 @@ def test_context_and_patch():
     import shutil, subprocess
     if shutil.which("git"):
         (root / "p.patch").write_bytes(patch.encode("utf-8"))
-        check = subprocess.run(["git", "apply", "--check", str(root / "p.patch")], cwd=orig,
-                               capture_output=True, text=True)
-        assert check.returncode == 0, check.stderr
+        _assert_git_applies(root / "p.patch", orig)
 
 
 def test_no_personal_data_in_repo_files():
@@ -829,9 +843,8 @@ def test_project_run_rejects_hostile_blocks_then_fixes_and_leaves_original_alone
     patch_path = root / "runs" / "proj" / "changes.patch"
     patch = patch_path.read_bytes()
     assert b"-    return a - b" in patch and b"+    return a + b" in patch and b"\r" not in patch, patch
-    check = subprocess.run(["git", "apply", "--check", str(patch_path)], cwd=orig,
-                           capture_output=True, text=True)
-    assert check.returncode == 0, check.stderr
+    if shutil.which("git"):
+        _assert_git_applies(patch_path, orig)
 
     text = (root / "runs" / "proj.json").read_text(encoding="utf-8")
     record = json.loads(text)
@@ -1511,12 +1524,20 @@ class _Client:
 
     def request(self, method, path, headers=None, cookie=True, host=None, body=None):
         import http.client
-        conn = http.client.HTTPConnection("127.0.0.1", self.server.port, timeout=5)
+        conn = http.client.HTTPConnection("127.0.0.1", self.server.port, timeout=HANG_GUARD)
         hdrs = {"Host": host or f"127.0.0.1:{self.server.port}"}
         if cookie:
             hdrs["Cookie"] = f"dash={self.token}"
         hdrs.update(headers or {})
+        # One write for headers and body. The server refuses some requests without reading the body
+        # and closes; a body still on its way then resets the connection and loses the response.
+        # All requests here fit the server's 8192-byte read buffer.
+        parts = []
+        conn.connect()
+        conn.send = parts.append
         conn.request(method, path, body=body, headers=hdrs)
+        del conn.send
+        conn.send(b"".join(parts))
         resp = conn.getresponse()
         body = resp.read()
         out = (resp.status, {k.lower(): v for k, v in resp.getheaders()}, body)
@@ -1541,7 +1562,7 @@ def _dashboard(root):
     finally:
         server.shutdown()
         server.server_close()
-        thread.join(timeout=5)
+        thread.join(timeout=HANG_GUARD)
 
 
 def test_dashboard_listens_on_loopback_only_and_nobody_else_can_take_the_port():
@@ -1810,7 +1831,7 @@ def test_page_logic_passes_its_node_tests():
     assert done.returncode == 0 and "logic checks passed" in done.stdout, done.stdout + done.stderr
 
 
-def _wait_for(predicate, timeout=20.0, step=0.05):
+def _wait_for(predicate, timeout=HANG_GUARD, step=0.05):
     deadline = time.time() + timeout
     while time.time() < deadline:
         value = predicate()
@@ -1824,7 +1845,11 @@ def _pause_event(root, thread):
     path = root / thread / "trace.jsonl"
     if not path.exists():
         return None
-    return next((e for e in _events(root, thread) if e["event"] == "pause"), None)
+    try:
+        events = _events(root, thread)
+    except ValueError:  # caught a line half written; the caller polls again
+        return None
+    return next((e for e in events if e["event"] == "pause"), None)
 
 
 class _RunInThread:
@@ -1843,7 +1868,7 @@ class _RunInThread:
         self.thread = threading.Thread(target=go, daemon=True)
         self.thread.start()
 
-    def join(self, timeout=30):
+    def join(self, timeout=HANG_GUARD):
         self.thread.join(timeout)
         assert not self.thread.is_alive(), "the run is still waiting"
         if self.error:
@@ -1924,7 +1949,7 @@ def test_a_paused_run_can_be_answered_from_the_dashboard():
     forever = threading.Event()
 
     def silent_terminal():
-        forever.wait(60)
+        forever.wait()  # the test sets it; no limit of its own
         raise EOFError
 
     install(code=BROKEN)
@@ -1956,20 +1981,33 @@ def test_terminal_answer_still_works_and_wrong_or_stale_dashboard_replies_are_ig
     def terminal():
         calls.append(1)
         if len(calls) == 1:
-            typed.wait(60)
+            typed.wait()  # a limit here would type "stop" before the test is ready
             return "stop"
         raise EOFError
 
+    term = cli._Terminal(terminal)
+    drained = threading.Event()
+    real_drain = term.drain
+
+    def drain():
+        dropped = real_drain()
+        drained.set()
+        return dropped
+
+    term.drain = drain
     install(code=BROKEN)
-    with mock.patch.object(cli, "_terminal", cli._Terminal(terminal)):
+    with mock.patch.object(cli, "_terminal", term):
         run = _RunInThread(task="is_palindrome", tests=checks.TESTS, thread="term", runs_dir=root)
-        pause = _wait_for(lambda: _pause_event(root, "term"))
-        time.sleep(0.6)  # the wait has started and dropped anything typed before the question
-        mailbox.write_reply(root / "term", "not-this-pause-1", "accept")       # wrong nonce
-        _wait_for(lambda: not (root / "term" / "owner_reply.json").exists())
-        assert run.thread.is_alive(), "a reply for another pause must not end the run"
-        typed.set()
-        values = run.join()
+        try:
+            pause = _wait_for(lambda: _pause_event(root, "term"))
+            assert drained.wait(HANG_GUARD), "the wait drops anything typed before the question"
+            mailbox.write_reply(root / "term", "not-this-pause-1", "accept")       # wrong nonce
+            _wait_for(lambda: not (root / "term" / "owner_reply.json").exists())
+            assert run.thread.is_alive(), "a reply for another pause must not end the run"
+            typed.set()
+            values = run.join()
+        finally:
+            typed.set()
     assert values["outcome"] == "stopped by owner: stop", values["outcome"]
     owner = next(e for e in _events(root, "term") if e["event"] == "owner_call")
     assert owner["source"] == "terminal", owner
@@ -1986,9 +2024,11 @@ def test_lines_typed_while_no_question_is_open_are_not_answers():
     term.lines.put("typing")
     assert term.drain() == 2 and term.drain() == 0
     term.start()
+    reader = term.thread
     _wait_for(lambda: term.eof)
+    reader.join(HANG_GUARD)  # eof is set just before the thread returns
     term.start()  # EOF is final: no new reader is started in a loop
-    assert term.thread is not None and not term.thread.is_alive()
+    assert term.thread is reader and not reader.is_alive()
 
 
 NONCE = "nonce-abcdef12"
@@ -2148,11 +2188,15 @@ def test_owner_reply_endpoint_is_rate_limited_and_never_needs_a_get():
     from agent_loop import dashboard
     root = pathlib.Path(tempfile.mkdtemp())
     _paused_fixture(root)
-    with _dashboard(root) as c:
+    now = [1000.0]  # the server's clock, moved by hand
+    clock = SimpleNamespace(**{**vars(time), "monotonic": lambda: now[0]})  # only monotonic() is faked
+    with mock.patch.object(dashboard, "time", clock), _dashboard(root) as c:
         assert _post(c, dict(GOOD_POST, text=""))[0] == 400            # reaches validation: uses the slot
         assert _post(c, dict(GOOD_POST, text=""))[0] == 429            # one attempt per second, valid or not
         assert _post(c, GOOD_POST)[0] == 429
-        time.sleep(dashboard.POST_INTERVAL + 0.1)
+        now[0] = 1000.0 + dashboard.POST_INTERVAL - 0.001
+        assert _post(c, GOOD_POST)[0] == 429, "still inside the interval"
+        now[0] = 1000.0 + dashboard.POST_INTERVAL                      # refused attempts did not restart it
         assert _post(c, GOOD_POST)[0] == 200
         assert c.request("GET", "/api/owner_reply")[0] == 404, "reading is not a way to write"
         assert c.request("GET", "/api/owner_reply?id=waiting&nonce=" + NONCE + "&text=stop")[0] == 404
@@ -2161,25 +2205,34 @@ def test_owner_reply_endpoint_is_rate_limited_and_never_needs_a_get():
 
 def test_answering_from_the_page_end_to_end_with_a_real_paused_run():
     import json, pathlib, tempfile, threading
-    from agent_loop import dashboard
+    from agent_loop import dashboard, mailbox
     root = pathlib.Path(tempfile.mkdtemp())
     forever = threading.Event()
+    looked = []  # what each of the run's mailbox checks found
+    consume = mailbox.consume_reply
+
+    def spy(thread_dir, nonce):
+        found = consume(thread_dir, nonce)
+        looked.append(found)
+        return found
 
     def silent_terminal():
-        forever.wait(60)
+        forever.wait()  # the test sets it; no limit of its own
         raise EOFError
 
     install(code=BROKEN)
     with mock.patch.object(dashboard, "POST_INTERVAL", 0), mock.patch.object(cli, "_terminal", cli._Terminal(silent_terminal)), \
-            _dashboard(root) as c:
+            mock.patch.object(mailbox, "consume_reply", spy), _dashboard(root) as c:
         run = _RunInThread(task="is_palindrome", tests=checks.TESTS, thread="live", runs_dir=root)
         try:
             summary = _wait_for(lambda: next((r for r in c.get_json("/api/runs")[1]["runs"] if r["id"] == "live" and r["status"] == "paused"), None))
             pause = next(e for e in c.get_json("/api/trace?id=live&after=0")[1]["events"] if e["event"] == "pause")
             assert summary["status"] == "paused" and pause["nonce"]
             assert _post(c, {"id": "live", "nonce": "not-the-nonce-00", "text": "stop"})[0] == 409
-            time.sleep(0.05)
-            assert run.thread.is_alive(), "a wrong answer does not end the run"
+            seen = len(looked)
+            # the second new check began after the refusal; a run that has ended makes no more
+            _wait_for(lambda: len(looked) >= seen + 2 or not run.thread.is_alive())
+            assert not any(looked) and run.thread.is_alive(), "a wrong answer does not end the run"
             status, _, body = _post(c, {"id": "live", "nonce": pause["nonce"], "text": "stop"})
             assert status == 200, body
             values = run.join()
@@ -2587,7 +2640,7 @@ def test_real_docker_planted_startup_code_cannot_fake_a_pass_but_the_old_command
         new = sandbox.project_docker_cmd("planted-old", ws, image, "pytest -q")
         i = new.index(image)
         old = new[:i] + ["-e", "PYTHONPATH=/work:/work/src", image, "pytest", "-p", "no:cacheprovider", "-q"]
-        fooled = subprocess.run(old, capture_output=True, encoding="utf-8", errors="replace", timeout=120)
+        fooled = subprocess.run(old, capture_output=True, encoding="utf-8", errors="replace", timeout=HANG_GUARD)
         assert fooled.returncode == 0, "the attack must work against the old command, or this test proves nothing"
     left = subprocess.run(["docker", "ps", "-a", "--filter", "name=agent-loop-", "--format", "{{.Names}}"],
                           capture_output=True, text=True).stdout.split()
@@ -3059,21 +3112,49 @@ def test_non_cp1252_code_and_output_do_not_crash_the_check():
 
 
 def _docker_up():
-    import shutil
-    return bool(shutil.which("docker")) and subprocess.run(
-        ["docker", "info"], capture_output=True).returncode == 0
+    """True only for a daemon running Linux containers: the sandbox image cannot run on Windows ones."""
+    if not shutil.which("docker"):
+        return False
+    info = subprocess.run(["docker", "info", "--format", "{{.OSType}}"], capture_output=True, text=True)
+    return info.returncode == 0 and info.stdout.strip() == "linux"
 
 
 def _require_docker():
-    """True when Docker is up. Down is a failure, so a green run means the sandbox was exercised;
-    AGENT_LOOP_SKIP_DOCKER=1 is the explicit offline opt-out."""
+    """True when Linux-container Docker is up. Anything else is a failure, so a green run means the
+    sandbox was exercised; AGENT_LOOP_SKIP_DOCKER=1 is the explicit offline opt-out."""
     if _docker_up():
         return True
     if os.environ.get("AGENT_LOOP_SKIP_DOCKER") == "1":
-        print("  (docker not available - skipped)")
+        print("  (Linux-container docker not available - skipped)")
         return False
-    raise AssertionError("Docker is not running: the real-Docker tests would be skipped, not passed "
+    raise AssertionError("Docker with Linux containers is not available (not installed, not running, or "
+                         "running Windows containers): the real-Docker tests would be skipped, not passed "
                          "(set AGENT_LOOP_SKIP_DOCKER=1 to skip on purpose)")
+
+
+def test_require_docker_needs_a_linux_daemon_and_skips_only_on_the_opt_out():
+    cases = [  # (docker binary, `docker info` exit code, OSType it prints, usable)
+        ("docker", 0, "linux", True),
+        ("docker", 0, "windows", False),
+        ("docker", 1, "", False),           # daemon down
+        ("docker", 1, "linux", False),      # a failed call is not trusted, whatever it printed
+        (None, 0, "linux", False),          # no docker binary
+    ]
+    for binary, code, ostype, usable in cases:
+        def fake_run(cmd, **kw):
+            assert binary and cmd[:2] == ["docker", "info"], cmd
+            return SimpleNamespace(returncode=code, stdout=ostype + NL, stderr="")
+
+        for opt_out in ("0", "1"):
+            case = (binary, code, ostype, opt_out)
+            env = mock.patch.dict(os.environ, {"AGENT_LOOP_SKIP_DOCKER": opt_out})
+            with env, mock.patch.object(shutil, "which", lambda _name: binary), mock.patch.object(subprocess, "run", fake_run):
+                try:
+                    got = _require_docker()
+                except AssertionError as exc:
+                    assert not usable and opt_out == "0" and "Linux containers" in str(exc), (case, exc)
+                else:
+                    assert got is usable and (usable or opt_out == "1"), (case, got)
 
 
 def test_real_docker_project_sandbox():
@@ -3147,6 +3228,29 @@ def test_docker_timeout_kills_container():
     assert not ok and "timeout" in out, out
     run_name = calls[0][calls[0].index("--name") + 1]
     assert calls[1] == ["docker", "kill", run_name], calls
+
+
+def test_configured_time_limits_reach_subprocess_and_a_timeout_is_a_failed_result():
+    from agent_loop import config
+    for cfg in (config.DEFAULTS, config.load_config(config.CONFIG_PATH, env={})):  # the shipped limits
+        assert (cfg["test_timeout"], cfg["project_test_timeout"]) == (15, 120), cfg
+    limits = []
+
+    def hang(cmd, **kw):
+        if cmd[:2] == ["docker", "kill"]:
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if cmd[:3] == ["docker", "image", "inspect"]:
+            return SimpleNamespace(returncode=0, stdout="", stderr="")      # already built
+        limits.append(kw.get("timeout"))
+        raise subprocess.TimeoutExpired(cmd, kw.get("timeout"))
+
+    with mock.patch.object(checks, "SANDBOX", "local"), mock.patch.object(checks, "TEST_TIMEOUT", 7), \
+            mock.patch.object(checks.subprocess, "run", hang):
+        assert checks.run_tests("pass") == (False, "timeout after 7s")
+    with _docker_mode(), mock.patch.dict(sandbox.CONFIG, {"project_test_timeout": 11}), \
+            mock.patch.object(sandbox.subprocess, "run", hang):
+        assert sandbox.run_project_tests(pathlib.Path(tempfile.mkdtemp()), "pytest", []) == (False, "timeout after 11s")
+    assert limits == [7, 11], limits
 
 
 def test_missing_docker_fails_closed():
