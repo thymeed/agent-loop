@@ -2973,7 +2973,7 @@ def test_csvrow_experiment_patches_load_with_their_values():
     import pathlib
     from agent_loop import config
     experiments = pathlib.Path(__file__).resolve().parent / "experiments"
-    base = config.load_config(config.CONFIG_PATH, env={})
+    base = _ollama_escalation_base(config.load_config(config.CONFIG_PATH, env={}))  # what these patches meant
     want = {
         "csvrow-path": {"prompt_variants": ["real_path_example"]},
         "csvrow-noplan": {"prompt_variants": ["no_plan"]},
@@ -3027,28 +3027,37 @@ def test_the_pre_run_line_names_prompt_variants_and_is_otherwise_unchanged():
     assert both.endswith("   prompt variants: ['real_path_example', 'no_plan']"), both
 
 
+def _ollama_escalation_base(base):
+    """The config before the 35B became the default escalation: what the older experiment patches mean."""
+    return {**base, "models": {**base["models"], "escalation": "ollama:qwen3:8b"},
+            "model_options": {"escalation": {"reasoning": False}}}
+
+
 def test_the_shipped_experiment_files_change_only_what_they_say():
     import pathlib
     from agent_loop import config
     experiments = pathlib.Path(__file__).resolve().parent / "experiments"
     base = config.load_config(config.CONFIG_PATH, env={})
+    old = _ollama_escalation_base(base)  # every patch except bigger-escalation is measured against this
     results = {p.stem: config.load_config(config.CONFIG_PATH, env={"AGENT_LOOP_CONFIG": str(p)})
                for p in sorted(experiments.glob("*.yaml"))}
     assert sorted(results) == ["control", "csvrow-bigger-escalation", "csvrow-bigger-worker", "csvrow-noplan",
                                "csvrow-path", "csvrow-qwen3-worker", "think-capped", "think-default",
                                "think-off"], sorted(results)
-    # the adopted setting: the experiment found thinking off as good and about three times faster
-    assert base["model_options"] == {"escalation": {"reasoning": False}}, base["model_options"]
+    # the default: the 35B on a local openai: server, which takes no model options
+    assert base["models"]["escalation"].startswith("openai:") and "@http://127.0.0.1:" in base["models"]["escalation"], base["models"]
+    assert base["model_options"] == {}, base["model_options"]
     assert base["prompt_variants"] == [], "the default has no prompt variant"
     for name, cfg in results.items():
         if name not in ("csvrow-path", "csvrow-noplan"):  # pinned exactly by the csvrow test above
             assert cfg["prompt_variants"] == [], f"{name} must not switch on a prompt variant"
         if name not in ("csvrow-qwen3-worker", "csvrow-bigger-worker", "csvrow-bigger-escalation"):
-            assert cfg["models"] == base["models"], f"{name} must not change models"
+            assert cfg["models"] == old["models"], f"{name} must not change models (it keeps the Ollama escalation)"
         assert {k: v for k, v in cfg.items() if k not in ("model_options", "models", "prompt_variants", "override")} == \
             {k: v for k, v in base.items() if k not in ("model_options", "models", "prompt_variants", "override")}, \
             f"{name} changes more than model options, models and prompt variants"
-    assert results["control"]["model_options"] == base["model_options"]
+    assert results["control"]["models"] == old["models"] and results["control"]["model_options"] == old["model_options"], \
+        "control is the old default: qwen3:8b with thinking off"
     assert results["think-off"]["model_options"]["escalation"] == {"reasoning": False}
     assert results["think-default"]["model_options"]["escalation"] == {"reasoning": None}, "re-creates the old control"
     assert results["think-capped"]["model_options"]["escalation"] == {"reasoning": True, "num_predict": 4096}
@@ -3056,15 +3065,13 @@ def test_the_shipped_experiment_files_change_only_what_they_say():
                if not name.startswith("csvrow-")), "only the escalation role is touched"
     assert set(results["csvrow-qwen3-worker"]["model_options"]) == {"escalation", "worker"}
     big = results["csvrow-bigger-worker"]
-    assert {r: m for r, m in big["models"].items() if r != "worker"} == {r: m for r, m in base["models"].items() if r != "worker"}, \
-        "the bigger-worker patch changes only the worker"
+    assert {r: m for r, m in big["models"].items() if r != "worker"} == {r: m for r, m in old["models"].items() if r != "worker"}, \
+        "the bigger-worker patch changes only the worker (the escalation stays the old Ollama one)"
     assert big["models"]["worker"].startswith("openai:") and "@http://127.0.0.1:" in big["models"]["worker"], big["models"]["worker"]
-    assert big["model_options"] == base["model_options"], "and no model options"
+    assert big["model_options"] == old["model_options"], "and no other model options"
     esc = results["csvrow-bigger-escalation"]
-    assert {r: m for r, m in esc["models"].items() if r != "escalation"} == \
-        {r: m for r, m in base["models"].items() if r != "escalation"}, "the bigger-escalation patch changes only the escalation role"
-    assert esc["models"]["escalation"].startswith("openai:") and "@http://127.0.0.1:" in esc["models"]["escalation"], esc["models"]["escalation"]
-    assert esc["model_options"] == {}, "the openai: role takes no options, so the patch clears the base's"
+    assert esc["models"] == base["models"] and esc["model_options"] == base["model_options"] == {}, \
+        "the bigger-escalation patch is now the default: it changes nothing"
 
 
 def test_strip_think_removes_reasoning_but_nothing_else():

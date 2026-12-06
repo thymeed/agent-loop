@@ -1,2 +1,9 @@
-# Control: no changes. The run uses config.yaml exactly as it is (today: escalation thinking OFF).
-# For the model's default thinking, use think-default.yaml.
+# Control: the configuration in force before the default escalation became the 35B on PolyStrata:
+# the escalation is qwen3:8b (Ollama) with thinking OFF. The default now is the bigger-escalation
+# variant, so a run with no patch is no longer this control. For the model's default thinking, use
+# think-default.yaml.
+models:
+  escalation: "ollama:qwen3:8b"
+model_options:
+  escalation:
+    reasoning: false
