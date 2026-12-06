@@ -29,6 +29,19 @@ python -m venv .venv
 
 Needs Ollama (with the models above pulled) and Docker running.
 
+### Optional: a local OpenAI-compatible server for a role
+
+A role in `config.yaml` can use a model served on this machine through an OpenAI-compatible API,
+written `openai:<model>@http://127.0.0.1:<port>/v1`. This needs one extra package:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-openai.txt
+```
+
+Only `127.0.0.1` and `[::1]` over plain `http` are accepted (not `localhost`, no credentials in the address),
+and the client ignores proxy settings in the environment, so it sends prompts and code only to this machine.
+`model_options` are Ollama's and are refused for these roles. Example: `experiments/csvrow-bigger-worker.yaml`.
+
 ## Run
 
 ```powershell
