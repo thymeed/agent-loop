@@ -1166,6 +1166,77 @@ def test_project_tests_build_once_fail_closed_and_kill_on_timeout():
     assert not ok and "install Docker" in out, out
 
 
+def _check_workspace_readable(root):
+    """The checks of the workspace-permission test, on a folder `root` that exists and is empty. POSIX only."""
+    import stat
+    from agent_loop import workspace as ws_mod
+    project, outside = root / "project", root / "outside.txt"
+    (project / "pkg" / "sub").mkdir(parents=True)
+    private = project / "pkg" / "private.py"
+    runnable = project / "pkg" / "sub" / "run.sh"
+    private.write_text("x = 1\n", encoding="utf-8")
+    runnable.write_text("echo hi\n", encoding="utf-8")
+    outside.write_text("secret\n", encoding="utf-8")
+    os.chmod(private, 0o600)
+    os.chmod(runnable, 0o700)
+    os.chmod(outside, 0o600)
+    os.chmod(project / "pkg" / "sub", 0o700)
+    os.chmod(project / "pkg", 0o700)
+    os.symlink(outside, project / "link.txt")  # a link to a file outside the workspace
+    locked = project / "locked"                 # a folder its owner cannot enter yet, holding a private file
+    locked.mkdir()
+    (locked / "inner.py").write_text("y = 2" + chr(10), encoding="utf-8")
+    os.chmod(locked / "inner.py", 0o600)
+    os.chmod(locked, 0o000)
+
+    ws_mod.make_readable(project)
+
+    def mode(path):
+        return stat.S_IMODE(path.stat().st_mode)
+    assert mode(private) & 0o044 == 0o044, oct(mode(private))        # another user can read it
+    assert mode(private) & 0o111 == 0, oct(mode(private))            # and it did not become executable
+    assert mode(project / "pkg") & 0o055 == 0o055, oct(mode(project / "pkg"))  # and enter its folder
+    assert mode(project / "pkg" / "sub") & 0o055 == 0o055
+    assert mode(runnable) & 0o155 == 0o155, oct(mode(runnable))      # an executable file stays executable, for all
+    assert mode(private) & 0o022 == 0 and mode(project / "pkg") & 0o022 == 0, "write bits were added"
+    assert mode(outside) == 0o600, oct(mode(outside))                # the link was not followed
+    assert mode(locked) & 0o055 == 0o055 and mode(locked / "inner.py") & 0o044 == 0o044, oct(mode(locked))  # entered first
+
+
+def test_workspace_is_made_readable_for_the_sandbox_user():
+    """copy2 keeps a 0600 file at 0600, and the container user (uid 65534) cannot read it. POSIX only."""
+    if os.name == "nt":
+        return  # Windows has no such modes; Docker Desktop maps them
+    root = _SCRATCH / "readable"
+    root.mkdir()
+    _check_workspace_readable(root)
+
+
+def test_project_tests_make_the_workspace_readable_before_the_container_starts():
+    import pathlib, tempfile
+    ws = pathlib.Path(tempfile.mkdtemp())
+    events = []
+
+    def fake_run(cmd, **kw):
+        events.append(cmd[1] if cmd[0] == "docker" else cmd[0])
+        return SimpleNamespace(returncode=0, stdout="1 passed", stderr="")
+
+    with _docker_mode(), mock.patch.object(sandbox.subprocess, "run", fake_run), \
+            mock.patch.object(sandbox, "make_readable", lambda root: events.append(("readable", root))):
+        ok, out = sandbox.run_project_tests(ws, "pytest", [])
+    assert ok, out
+    assert events[0] == ("readable", ws) or ("readable", ws) in events, events
+    assert events.index(("readable", ws)) < events.index("run"), events  # before `docker run`
+
+    def refuse(root):
+        raise PermissionError("denied")
+    events.clear()
+    with _docker_mode(), mock.patch.object(sandbox.subprocess, "run", fake_run), \
+            mock.patch.object(sandbox, "make_readable", refuse):
+        ok, out = sandbox.run_project_tests(ws, "pytest", [])
+    assert not ok and "readable" in out and "run" not in events, (out, events)  # fails closed, no container
+
+
 def test_build_context_is_made_under_the_project_scratch():
     import pathlib
     seen = {}

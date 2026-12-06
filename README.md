@@ -256,7 +256,9 @@ requirements: ['six==1.17.0']       # optional; installed at image build time on
   path is relative and inside the project (no `..`, drive letters, symlinks or `.git`).
   A bad path fails the lap; nothing from that reply is tested.
 - Tests run with `pytest` (`python -I -m pytest`, pinned in the image) in the Docker sandbox:
-  workspace mounted read-only, no network. Packages in `requirements:` are installed while the
+  workspace mounted read-only, no network. On POSIX systems (not Windows) the loop first adds read permission (and enter
+  permission on folders) for every user, because the container runs as another user and a project file that is
+  `0600` would otherwise be invisible to it; it also makes a file the owner can already run runnable for everyone, never adds write, and skips symlinks. Packages in `requirements:` are installed while the
   image is built, never at test time, and they are code that runs inside the image. `pytest` and
   its dependencies (`pluggy`, `iniconfig`, `packaging`, `pygments`) are reserved there (any
   spelling is refused), since the image holds them fixed. Only `pytest` is pinned to a version;

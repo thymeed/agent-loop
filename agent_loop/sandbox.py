@@ -14,6 +14,7 @@ from pathlib import Path
 
 from . import checks
 from .config import CONFIG
+from .workspace import make_readable
 
 DOCKERFILE = Path(__file__).resolve().parent.parent / "sandbox" / "Dockerfile"
 VERIFIER = Path(__file__).resolve().parent.parent / "sandbox" / "verify_pytest.py"  # the image's last build step
@@ -129,6 +130,10 @@ def run_project_tests(workspace: Path, command: str, requirements: list[str]) ->
     safe, why = checks.verify_sandbox()  # same lockdown flags; refuse to run anything if it is not real
     if not safe:
         return False, why
+    try:
+        make_readable(workspace)  # the container user is not the owner of these files
+    except OSError as exc:
+        return False, f"could not make the workspace readable for the sandbox: {exc}"
     try:
         image = ensure_image(requirements)
         name = f"agent-loop-{uuid.uuid4().hex[:12]}"
