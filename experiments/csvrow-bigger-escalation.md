@@ -61,3 +61,28 @@ Nulls are reported the same as wins. Reports go to `runs/evals/` with labels `cs
    Answer: reuse. The bigger-worker rule asked for a fresh control, so this is a deliberate difference from it.
 2. Is the table above (copied from the bigger-worker rule) the one you want? Answer: yes.
 3. OK to run the code change as its own unit before any run? Answer: yes; it is PR #7, merged.
+
+
+## Dated note, 2026-12-06: results and decision (appended; the rule above is not edited)
+The status line at the top of this file predates the runs: both ran on 2026-12-06 and nothing above is changed.
+
+Results (read from the report files in `runs/evals/`, all `finished: True`, no `--budget`):
+- csvrow, `csvrow-bigger-escalation-20261206-142703-d204`: **10/10** against the reused control `csvrow-control-20261206-041032-67d8` at **1/10**, so d = 9. Decision table: d >= 6, ADOPT-CANDIDATE.
+  0 errors; 10 escalations, 10 escalation passes (control: 9 escalations, 0 passes). Mean 146.8 s and 19,504 tokens per attempt (control: 35.7 s and 10,259).
+  All 10 patches changed only `csvrow/parse.py`; the test-file hash equals the fixture in all 10. Against Python's `csv` module, each patch matches on 23 of 25 inputs
+  and differs on the same two (`''` and `a"b,c`), as the bigger-worker patches did. So 10/10 means 10/10 on the 11 tests.
+- The other five tasks, `bigger-escalation-others-20261206-152133-0a0d`, 3 attempts each: **15/15** (fizzbuzz, intervals, palindrome, slugify, wordwrap 3/3 each), 0 errors,
+  3 escalations. The baseline for the same five (`baseline-20261029-170057-83ae`) was 13/15 (intervals 2/3, slugify 2/3). The condition "lose no more than one pass in total
+  against the baseline" is met (+2, no task lost a pass).
+
+Decision (owner, 2026-12-06): "Once main CI on 56df0da is green, I'm adopting bigger-escalation as the default." Main CI on `56df0da` was green (all five jobs `success`).
+`config.yaml` now sends the escalation to the 35B on PolyStrata and sets no model options for it. The control and think-* patches and the older csvrow patches were pinned to
+`ollama:qwen3:8b` (thinking off, as before), and each of the nine patches resolves to the same configuration as before the change.
+
+Caveats that stay attached to this decision:
+- The baseline ran with `--budget 40000` and a thinking-on `qwen3:8b` escalation. The five-task run had no budget and the 35B escalation, so the comparison is not like for like.
+- The control's escalation is `qwen3:8b` with thinking off; the 35B runs with the server's own thinking budget. d = 9 measures model size and thinking together; it does not say which one helped.
+- Only 3 attempts per task on the five tasks (one flip moves a task by 33 points) and 10 on csvrow.
+- Mean seconds per attempt on csvrow went from 35.7 to 146.8, and the easy tasks that never escalate were slower than in the baseline (cause not tested). Seconds on this GPU also depend
+  on Ollama models sharing it: a fix that unloads them before the escalation call is in `agent_loop/nodes.py` (PR #9).
+- The default now needs PolyStrata running on 127.0.0.1:8080 and `requirements-openai.txt`. Without PolyStrata an attempt that reaches the escalation fails at that call; there is no start-up check yet.

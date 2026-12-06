@@ -1,2 +1,8 @@
 # csvrow "no-plan" variant: the lead makes no call and the worker gets no plan ("Plan: none").
 prompt_variants: [no_plan]
+# Pinned: the escalation is qwen3:8b (Ollama), as before the default became the 35B on PolyStrata.
+models:
+  escalation: "ollama:qwen3:8b"
+model_options:
+  escalation:
+    reasoning: false

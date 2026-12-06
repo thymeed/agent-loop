@@ -1,8 +1,9 @@
 # agent-loop
 
 Lead → worker → check → reviewer loop with a 3-rejection cap, built on LangGraph
-and local Ollama models: `gemma3:4b` plans, `qwen2.5-coder:7b` writes and reviews, and
-`qwen3:8b` gets one escalation attempt at the cap (set per role in `config.yaml`).
+and local models: `gemma3:4b` plans and `qwen2.5-coder:7b` writes and reviews (both on Ollama), and
+Qwen3.6-35B-A3B, served by PolyStrata on this machine, gets one escalation attempt at the cap
+(set per role in `config.yaml`).
 Three kinds of task share the loop: **code** (a function checked by asserts), **project**
 (changes to a real directory, checked by its own pytest) and **research** (answers checked
 against fetched arXiv abstracts). Model output is never trusted: everything it writes runs in
@@ -29,6 +30,16 @@ python -m venv .venv
 
 Needs Ollama (with the models above pulled) and Docker running.
 
+**The default escalation model needs PolyStrata.** `config.yaml` sends the escalation attempt to
+`qwen3.6-35b-a3b-ud-q3_k_m` on PolyStrata at `127.0.0.1:8080` through the `openai:` provider, so
+PolyStrata must be running with that model, and the extra package below must be installed
+(`requirements-openai.txt`; without it the loop stops at start-up and says so). Without PolyStrata
+the loop runs, but an attempt that reaches the escalation fails at that call. To go back to
+`qwen3:8b` on Ollama (`ollama pull qwen3:8b`; thinking off, as before): run with
+`AGENT_LOOP_CONFIG=experiments\control.yaml`, or in `config.yaml` set `escalation: ollama:qwen3:8b`
+and add `model_options: {escalation: {reasoning: false}}`. To turn escalation off, delete the
+`escalation:` line.
+
 ### Optional: a local OpenAI-compatible server for a role
 
 A role in `config.yaml` can use a model served on this machine through an OpenAI-compatible API,
@@ -41,8 +52,9 @@ written `openai:<model>@http://127.0.0.1:<port>/v1`. This needs one extra packag
 Only `127.0.0.1` and `[::1]` over plain `http` are accepted (not `localhost`, no credentials in the address),
 and the client ignores proxy settings in the environment, so it sends prompts and code only to this machine.
 `model_options` are Ollama's and are refused for these roles. Example: `experiments/csvrow-bigger-worker.yaml`.
-A role that already has options in `config.yaml` (the escalation role does) also needs `model_options: {escalation: null}`
-in the patch, which clears them. A null for a role that has no model is an error, so a misspelled role name cannot pass silently.
+A role that has options set (the escalation role does, once switched back to `qwen3:8b`) also needs
+`model_options: {escalation: null}` in the patch when it moves to an `openai:` model, which clears them.
+A null for a role that has no model is an error, so a misspelled role name cannot pass silently.
 Before an escalation call to an `openai:` model, the loop asks this machine's Ollama to unload the models it has loaded
 (`keep_alive: 0`), because they hold VRAM the other server needs; if Ollama cannot be reached, the run goes on.
 
@@ -80,14 +92,16 @@ process (it asks the owner call again if it was paused at one):
 
 ## Escalation
 
-When a task hits the rejection cap, the model under `escalation:` in `config.yaml`
-(`qwen3:8b`) gets one attempt, with the same prompt and the same `check`, before the owner is
-asked. Its tokens show on their own `escalate` row. An owner reply that is guidance resets the
-cap and earns another escalation. Delete the `escalation:` line to turn it off; pull the model
-first with `ollama pull qwen3:8b`, and it should differ from the worker to be worth anything.
+When a task hits the rejection cap, the model under `escalation:` in `config.yaml` (the 35B on
+PolyStrata; see Install) gets one attempt, with the same prompt and the same `check`, before the
+owner is asked. Its tokens show on their own `escalate` row. An owner reply that is guidance
+resets the cap and earns another escalation. Delete the `escalation:` line to turn it off; the
+escalation model should differ from the worker to be worth anything. Decision record, with the
+numbers and caveats: `experiments/csvrow-bigger-escalation.md`.
 
-Its thinking is **off** (`model_options: escalation: reasoning: false`), which follows from the
-experiment below. When a thinking model does think, its reasoning is stripped from the reply
+The 35B takes no model options: it runs with the server's own thinking budget. The old
+`qwen3:8b` escalation ran with thinking **off** (`model_options: escalation: reasoning: false`),
+which follows from the experiment below. When a thinking model does think, its reasoning is stripped from the reply
 before anything is parsed, so draft file blocks inside it can never reach the workspace; the
 dashboard still shows the full text.
 

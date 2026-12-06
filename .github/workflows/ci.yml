@@ -25,7 +25,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
-      - run: python -m pip install -r requirements.txt -c .github/constraints.txt
+      - run: python -m pip install -r requirements.txt -r requirements-openai.txt -c .github/constraints.txt
       - run: python .github/run_tests.py blocking
       - run: node jstests/logic.test.js
       - run: python -m agent_loop.fixtures
@@ -60,7 +60,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - run: python -m pip install -r requirements.txt -c .github/constraints.txt
+      - run: python -m pip install -r requirements.txt -r requirements-openai.txt -c .github/constraints.txt
       # sandbox containers run with --pull never, so the pinned image has to be there first
       - if: matrix.os == 'ubuntu-latest'
         run: docker pull "$(python -c 'from agent_loop.config import CONFIG; print(CONFIG["sandbox_image"])')"

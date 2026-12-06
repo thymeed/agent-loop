@@ -1,4 +1,9 @@
 # bigger-worker: the worker is Qwen3.6-35B-A3B heretic served by PolyStrata at 127.0.0.1:8080.
 # OpenAI-compatible endpoint, through the `openai:` provider (needs requirements-openai.txt).
+# Pinned: the escalation is qwen3:8b (Ollama), as before the default became the 35B on PolyStrata.
 models:
   worker: "openai:qwen3.6-35b-a3b-ud-q3_k_m@http://127.0.0.1:8080/v1"
+  escalation: "ollama:qwen3:8b"
+model_options:
+  escalation:
+    reasoning: false

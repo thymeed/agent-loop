@@ -1,10 +1,11 @@
-# bigger-escalation (nothing has run; the owner has not yet OKed starting it): the worker stays qwen2.5-coder:7b; the escalation
+# bigger-escalation: since 2026-12-06 this is the default in config.yaml, so this patch changes nothing now; it stays so the
+# reports labelled csvrow-bigger-escalation can be reproduced. The worker stays qwen2.5-coder:7b; the escalation
 # attempt at the cap goes to Qwen3.6-35B-A3B heretic served by PolyStrata at 127.0.0.1:8080.
 # Through the `openai:` provider (needs requirements-openai.txt).
 models:
   escalation: "openai:qwen3.6-35b-a3b-ud-q3_k_m@http://127.0.0.1:8080/v1"
-# The base config sets escalation options (reasoning: false); the openai provider takes none, so clear them
-# (a null clears a role's options; a null for a role with no model is an error).
+# The openai provider takes no model options, so clear any the base sets (a null clears a role's options;
+# a null for a role with no model is an error).
 # Confound: the control's escalation runs with thinking off; the 35B runs with the server's own thinking budget.
 model_options:
   escalation: null
