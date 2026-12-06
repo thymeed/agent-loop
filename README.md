@@ -34,7 +34,8 @@ Needs Ollama (with the models above pulled) and Docker running.
 `qwen3.6-35b-a3b-ud-q3_k_m` on PolyStrata at `127.0.0.1:8080` through the `openai:` provider, so
 PolyStrata must be running with that model, and the extra package below must be installed
 (`requirements-openai.txt`; without it the loop stops at start-up and says so). Without PolyStrata
-the loop runs, but an attempt that reaches the escalation fails at that call. To go back to
+`loop.py` runs, but an attempt that reaches the escalation fails at that call; `evals.py` stops before
+the first attempt and names the server (see "Starting the server on demand" for starting it automatically). To go back to
 `qwen3:8b` on Ollama (`ollama pull qwen3:8b`; thinking off, as before): run with
 `AGENT_LOOP_CONFIG=experiments\control.yaml`, or in `config.yaml` set `escalation: ollama:qwen3:8b`
 and add `model_options: {escalation: {reasoning: false}}`. To turn escalation off, delete the
@@ -78,6 +79,10 @@ escalation_server:
   start: ["C:\\path\\to\\your\\start-polystrata.bat"]
   ready_timeout: 300
 ```
+
+Before the first attempt, `evals.py` asks every `openai:` server in the config for `<address>/models` and stops, naming
+each one that does not answer with HTTP 200. The escalation server is not asked when `escalation_server` is set, since the loop starts it
+on demand; a server for any other role must already be up.
 
 ## Run
 

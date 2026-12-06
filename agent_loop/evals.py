@@ -18,7 +18,7 @@ from pathlib import Path
 
 import httpx
 
-from . import runs
+from . import runs, server
 from .cli import expand_task_files, run
 from .config import CONFIG
 from .tasks import load_task
@@ -197,8 +197,23 @@ def missing_models(config_models: dict[str, str], tags: dict) -> list[str]:
     return sorted(m for m in wanted if m not in have)
 
 
+def unreachable_servers(config_models: dict[str, str], escalation_server: dict | None) -> list[str]:
+    """`role at address` for each openai: server in the config that does not answer.
+
+    The escalation server is left out when `escalation_server` says how to start it: the loop starts it
+    on demand. Every other role has no such start, so its server must already be up."""
+    down = []
+    for role, spec in config_models.items():
+        if spec.partition(":")[0] != "openai" or (role == "escalation" and escalation_server):
+            continue
+        address = server.base_url_of(spec)
+        if not server.answers(address):
+            down.append(f"{role} at {address}")
+    return down
+
+
 def preflight() -> None:
-    """Fail fast, before a long run, if Ollama is down or a configured model is missing."""
+    """Fail fast, before a long run, if Ollama or an openai: server is down or a model is missing."""
     host = os.environ.get("OLLAMA_HOST", "http://localhost:11434")
     if "://" not in host:
         host = "http://" + host
@@ -211,6 +226,10 @@ def preflight() -> None:
     if missing:
         raise SystemExit("models not pulled: " + ", ".join(missing)
                          + "  (ollama pull <name>, or edit the config)")
+    down = unreachable_servers(CONFIG["models"], CONFIG["escalation_server"])
+    if down:
+        raise SystemExit("openai: server not answering: " + ", ".join(down)
+                         + "  (start it first; only the escalation server can start on demand, with escalation_server)")
 
 
 def config_line(cfg: dict) -> str:
