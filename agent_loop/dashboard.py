@@ -242,6 +242,7 @@ class _Handler(BaseHTTPRequestHandler):
     server: Dashboard
     server_version = "agent-loop-dashboard"
     sys_version = ""
+    timeout = 10  # seconds a client may stall mid-request; the body is read before anyone is logged in
 
     def log_message(self, *args):  # request lines can carry the login token; log nothing
         pass
@@ -314,14 +315,18 @@ class _Handler(BaseHTTPRequestHandler):
         the per-launch CSRF header, a JSON body of limited size, a run that is paused right now
         with this nonce, and an acceptable reply text. The server then writes one small file
         inside that run's own folder and nothing else."""
-        # Drain the body early so the client doesn't get a connection reset on any early return.
-        length = 0
+        # Read a small body before any early answer: a server that replies and closes with the
+        # body still unread resets the connection, and the client loses the answer. A body over
+        # the limit is never read (it gets 413 below), so a bogus length cannot make us buffer it.
         try:
             length = int(self.headers.get("Content-Length", ""))
         except ValueError:
-            pass
-        if length > 0:
-            self.rfile.read(length)
+            length = None
+        try:
+            body = self.rfile.read(length) if length is not None and 0 < length <= MAX_POST_BYTES else b""
+        except OSError:  # the client stalled or left before sending what it promised
+            self.close_connection = True
+            return
         if urlsplit(self.path).path != "/api/owner_reply":
             return self._method_not_allowed()
         if not self._host_ok() or not self._authed() or not self._origin_ok():
@@ -330,12 +335,14 @@ class _Handler(BaseHTTPRequestHandler):
             return self._deny(403)
         if not self.headers.get("Content-Type", "").lower().startswith("application/json"):
             return self._json({"error": "send JSON"}, 415)
+        if length is None:
+            return self._json({"error": "length required"}, 411)
         if not 0 < length <= MAX_POST_BYTES:
             return self._json({"error": "bad size"}, 413)
         if not self.server.allow_post():
             return self._json({"error": "slow down"}, 429)
         try:
-            data = json.loads(self.rfile.read(length))
+            data = json.loads(body)
         except ValueError:
             return self._json({"error": "bad request"}, 400)
         if not isinstance(data, dict) or not all(isinstance(data.get(k), str) for k in ("id", "nonce", "text")):

@@ -2895,15 +2895,15 @@ def test_the_shipped_experiment_files_change_only_what_they_say():
     base = config.load_config(config.CONFIG_PATH, env={})
     results = {p.stem: config.load_config(config.CONFIG_PATH, env={"AGENT_LOOP_CONFIG": str(p)})
                for p in sorted(experiments.glob("*.yaml"))}
-    assert sorted(results) == ["control", "csvrow-noplan", "csvrow-path", "csvrow-qwen3-worker",
-                               "think-capped", "think-default", "think-off"], sorted(results)
+    assert sorted(results) == ["control", "csvrow-bigger-worker", "csvrow-noplan", "csvrow-path",
+                               "csvrow-qwen3-worker", "think-capped", "think-default", "think-off"], sorted(results)
     # the adopted setting: the experiment found thinking off as good and about three times faster
     assert base["model_options"] == {"escalation": {"reasoning": False}}, base["model_options"]
     assert base["prompt_variants"] == [], "the default has no prompt variant"
     for name, cfg in results.items():
         if name not in ("csvrow-path", "csvrow-noplan"):  # pinned exactly by the csvrow test above
             assert cfg["prompt_variants"] == [], f"{name} must not switch on a prompt variant"
-        if name != "csvrow-qwen3-worker":
+        if name not in ("csvrow-qwen3-worker", "csvrow-bigger-worker"):
             assert cfg["models"] == base["models"], f"{name} must not change models"
         assert {k: v for k, v in cfg.items() if k not in ("model_options", "models", "prompt_variants", "override")} == \
             {k: v for k, v in base.items() if k not in ("model_options", "models", "prompt_variants", "override")}, \
@@ -2915,6 +2915,11 @@ def test_the_shipped_experiment_files_change_only_what_they_say():
     assert all(set(cfg["model_options"]) <= {"escalation"} for name, cfg in results.items()
                if not name.startswith("csvrow-")), "only the escalation role is touched"
     assert set(results["csvrow-qwen3-worker"]["model_options"]) == {"escalation", "worker"}
+    big = results["csvrow-bigger-worker"]
+    assert {r: m for r, m in big["models"].items() if r != "worker"} == {r: m for r, m in base["models"].items() if r != "worker"}, \
+        "the bigger-worker patch changes only the worker"
+    assert big["models"]["worker"].startswith("openai:") and "@http://127.0.0.1:" in big["models"]["worker"], big["models"]["worker"]
+    assert big["model_options"] == base["model_options"], "and no model options"
 
 
 def test_strip_think_removes_reasoning_but_nothing_else():
@@ -3364,16 +3369,126 @@ def test_dashboard_api_trace_after_edge_cases():
         assert status == 200 and body["total"] == 2, (status, body)
 
 
-def test_dashboard_post_drains_body_on_early_return():
-    """POST to wrong path with a body returns 405 (not connection reset) because the body is drained."""
+def _raw_post(c, headers, body=b"", send_body_after=0.0, wait=10, path="/api/wrong"):
+    """Send a POST by hand, headers first. Returns (status line, body-sent-ok) or the error name."""
+    import socket, time
+    head = "".join(f"{k}: {v}\r\n" for k, v in headers.items())
+    sock = socket.create_connection(("127.0.0.1", c.server.port), timeout=wait)
+    try:
+        sock.sendall((f"POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{c.server.port}\r\n{head}\r\n").encode("ascii"))
+        if body:
+            time.sleep(send_body_after)  # the server has decided by now; it must still wait for the body
+            sock.sendall(body)
+        data = b""
+        while True:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+        return data
+    finally:
+        sock.close()
+
+
+def test_dashboard_post_refused_early_is_still_answered_when_the_body_arrives_late():
+    """A refusal must not close with the body unread: the client would get a reset, not the answer.
+    Fails on a server that answers 405 and closes before the body has arrived."""
+    import pathlib, tempfile
+    body = b'{"id":"x","nonce":"y","text":"z"}'
+    with _dashboard(pathlib.Path(tempfile.mkdtemp())) as c:
+        data = _raw_post(c, {"Content-Length": str(len(body))}, body, send_body_after=0.3)
+        assert data.startswith(b"HTTP/1.0 405") or data.startswith(b"HTTP/1.1 405"), data[:80]
+
+
+def test_dashboard_post_never_reads_a_body_longer_than_the_limit():
+    """A huge Content-Length from a client that is not logged in must get an answer at once,
+    not make the server wait for (and buffer) gigabytes. Fails on a server that reads `length` bytes."""
+    import pathlib, tempfile
+    with _dashboard(pathlib.Path(tempfile.mkdtemp())) as c:
+        data = _raw_post(c, {"Content-Length": str(10 ** 10)}, wait=10)  # no cookie, no body ever sent
+        assert b" 405 " in data.split(b"\r\n", 1)[0], data[:80]
+
+
+def test_dashboard_post_gives_up_on_a_client_that_stalls_before_its_body():
+    """A client that promises a body and never sends it must be dropped, not hold a thread forever."""
+    import pathlib, tempfile
+    from agent_loop import dashboard
+    assert 0 < dashboard._Handler.timeout <= 30, "the handler must have a socket timeout"
+    with mock.patch.object(dashboard._Handler, "timeout", 0.5), _dashboard(pathlib.Path(tempfile.mkdtemp())) as c:
+        data = _raw_post(c, {"Content-Length": "34"}, wait=10)  # sends the headers, then nothing
+        assert data == b"", data[:80]  # closed without an answer, within the guard
+
+
+def test_owner_reply_without_a_usable_content_length_still_gets_411():
+    """The refusal for a missing or unreadable length survived moving the body read to the top."""
     import pathlib, tempfile
     root = pathlib.Path(tempfile.mkdtemp())
-    with _dashboard(root) as c:
-        # Send a POST with a body to the wrong path — should get 405, not a reset
-        body = b'{"id":"x","nonce":"y","text":"z"}'
-        status, headers, resp_body = c.request("POST", "/api/wrong", body=body, headers={"Content-Length": str(len(body))})
-        assert status == 405, f"expected 405, got {status}: {resp_body}"
-        assert b"method not allowed" in resp_body, resp_body
+    _paused_fixture(root)
+    with mock.patch.object(__import__("agent_loop.dashboard", fromlist=["x"]), "POST_INTERVAL", 0), _dashboard(root) as c:
+        base = {"Cookie": "dash=testtoken", "Content-Type": "application/json",
+                "Origin": f"http://127.0.0.1:{c.server.port}", "X-CSRF": c.server.csrf}
+        for extra in ({}, {"Content-Length": "abc"}):
+            data = _raw_post(c, dict(base, **extra), path="/api/owner_reply")
+            assert b" 411 " in data.split(b"\r\n", 1)[0], (extra, data[:80])
+
+
+def test_openai_provider_only_talks_to_this_machine():
+    """Prompts and code go to the address in the spec, so anything but loopback http is refused
+    before a client is built (the first block is what the earlier version accepted by default)."""
+    from agent_loop import config
+    for ok in ("http://127.0.0.1:8080/v1", "http://[::1]:8080/v1", "http://127.0.0.1/v1"):
+        config._require_loopback(ok, "openai:m@" + ok)
+    for bad in ("https://api.openai.com/v1", "http://api.openai.com/v1", "https://127.0.0.1:8080/v1",
+                "http://127.0.0.1.evil.example:8080/v1", "http://localhost.evil.example/v1",
+                "http://127.0.0.1:80@evil.example/v1", "http://evil.example/?h=127.0.0.1", "http://evil.example#@127.0.0.1",
+                "http://localhost:8080/v1", "http://0.0.0.0:8080/v1", "http://192.168.1.5:8080/v1", "http://127.0.0.1:99999/v1", "", "127.0.0.1:8080/v1"):
+        try:
+            config._require_loopback(bad, "openai:m@" + bad)
+        except ValueError:
+            continue
+        raise AssertionError(f"{bad!r} must be refused")
+
+
+def test_make_llm_openai_needs_an_explicit_local_address():
+    from agent_loop import config
+    for spec in ("openai:gpt-4o", "openai:gpt-4o@https://api.openai.com/v1", "openai:m@http://127.0.0.1:8080/v1x@evil.example"):
+        try:
+            config.make_llm(spec)
+        except ValueError:
+            continue
+        raise AssertionError(f"{spec!r} must be refused")
+    try:
+        config.make_llm("openai:m@http://127.0.0.1:8080/v1", {"num_predict": 10})
+    except ValueError as exc:
+        assert "only supported for ollama" in str(exc), exc
+    else:
+        raise AssertionError("Ollama's options must not reach an openai client")
+    try:
+        config.make_llm("nope:model")
+    except ValueError as exc:
+        assert "unknown provider" in str(exc), exc
+    else:
+        raise AssertionError("an unknown provider must still be refused")
+
+
+def test_openai_client_ignores_proxies_from_the_environment():
+    """Prompts and code go to the loopback address and nowhere else, even when the shell sets a proxy.
+    Fails on a client built without trust_env=False: httpx then picks the proxy up from the environment."""
+    try:
+        import httpx
+        import langchain_openai  # noqa: F401  (optional package; CI does not install it)
+    except ImportError:
+        print("  (langchain-openai not installed - skipped)")
+        return
+    from agent_loop import config
+    proxy = "http://10.9.9.9:3128"
+    env = {k: proxy for k in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "OPENAI_PROXY")}
+    with mock.patch.dict(os.environ, env):
+        llm = config.make_llm("openai:m@http://127.0.0.1:8080/v1")
+    url = httpx.URL("http://127.0.0.1:8080/v1")
+    for client in (llm.root_client._client, llm.root_async_client._client):
+        transport = client._transport_for_url(url)
+        assert getattr(getattr(transport, "_pool", None), "_proxy_url", None) is None, "a proxy would receive the prompts"
 
 
 if __name__ == "__main__":

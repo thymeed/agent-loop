@@ -1,0 +1,4 @@
+# bigger-worker: the worker is Qwen3.6-35B-A3B heretic served by PolyStrata at 127.0.0.1:8080.
+# OpenAI-compatible endpoint, through the `openai:` provider (needs requirements-openai.txt).
+models:
+  worker: "openai:qwen3.6-35b-a3b-ud-q3_k_m@http://127.0.0.1:8080/v1"

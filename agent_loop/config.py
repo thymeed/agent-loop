@@ -123,6 +123,22 @@ def load_config(path: Path = CONFIG_PATH, env=None) -> dict:
     return cfg
 
 
+LOOPBACK_HOSTS = ("127.0.0.1", "::1")  # not "localhost": the hosts file decides where that goes
+
+
+def _require_loopback(base_url: str, spec: str) -> None:
+    """Prompts and code go to this address, so it must be this machine. Nothing else is accepted."""
+    from urllib.parse import urlsplit
+    try:
+        parts = urlsplit(base_url)
+        parts.port  # raises ValueError for a bad port
+    except ValueError:
+        raise ValueError(f"{spec!r}: {base_url!r} is not a valid address") from None
+    if parts.scheme != "http" or parts.hostname not in LOOPBACK_HOSTS or parts.username or parts.password:
+        raise ValueError(f"{spec!r}: the openai provider only talks to this machine "
+                         f"(http://127.0.0.1 or http://[::1]), not {base_url!r}")
+
+
 def make_llm(spec: str, options: dict | None = None):
     """Build a chat model from 'provider:model' and that role's (already validated) options."""
     provider, _, model = spec.partition(":")
@@ -130,6 +146,25 @@ def make_llm(spec: str, options: dict | None = None):
         from langchain_ollama import ChatOllama
         # Ollama's default context is small and silently truncates long prompts.
         return ChatOllama(model=model, num_ctx=CONFIG["num_ctx"], **(options or {}))
+    if provider == "openai":
+        # An OpenAI-compatible server on this machine, e.g. "openai:model@http://127.0.0.1:8080/v1".
+        if options:  # the per-role options are Ollama's; load_config refuses them here, and so does this
+            raise ValueError(f"{spec!r}: model options are only supported for ollama models")
+        model, _, base_url = model.rpartition("@")
+        if not model:
+            raise ValueError(f"{spec!r}: write the model and its address as 'openai:<model>@http://127.0.0.1:<port>/v1'")
+        _require_loopback(base_url, spec)
+        try:
+            from langchain_openai import ChatOpenAI
+        except ImportError as exc:
+            raise ValueError("the openai provider needs the optional package: pip install -r requirements-openai.txt") from exc
+        # The address is this machine, so the client must not route it through a proxy from the
+        # environment (HTTP_PROXY, ALL_PROXY, OPENAI_PROXY): that would send prompts and code elsewhere.
+        import httpx
+        # A local server needs no key; this value is never a real credential.
+        return ChatOpenAI(model=model, base_url=base_url, api_key="not-needed-for-a-local-server",
+                          http_client=httpx.Client(trust_env=False), http_async_client=httpx.AsyncClient(trust_env=False),
+                          openai_proxy=None)
     raise ValueError(f"unknown provider {provider!r} in {spec!r}")
 
 

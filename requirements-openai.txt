@@ -1,0 +1,2 @@
+# Optional: only for roles that use an "openai:model@http://127.0.0.1:<port>/v1" local server.
+langchain-openai>=1.0.0
