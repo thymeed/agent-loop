@@ -5,8 +5,10 @@ security boundary for paths written by a model.
 """
 import difflib
 import fnmatch
+import os
 import re
 import shutil
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
@@ -85,6 +87,28 @@ def copy_project(src: Path, dest: Path, *, max_bytes: int) -> list[str]:
         shutil.copy2(src / rel, target)
     dest.mkdir(parents=True, exist_ok=True)  # an empty project still gets a workspace
     return sorted(skipped)
+
+
+def make_readable(root: Path) -> None:
+    """Let every user read the workspace and enter its folders (POSIX only; a no-op on Windows).
+
+    `copy_project` keeps each file's mode, so a project file that is 0600 stays 0600, and the sandbox
+    container runs as another user (uid 65534) that then sees nothing. This only adds read, and execute
+    on folders and on files the owner can already execute; it never adds write. Symlinks are skipped,
+    not followed, so a link cannot make this change a file outside the workspace."""
+    if os.name == "nt":
+        return
+    todo = [Path(root)]
+    while todo:
+        path = todo.pop()
+        if path.is_symlink():
+            continue
+        mode = stat.S_IMODE(path.stat().st_mode)
+        if path.is_dir():
+            os.chmod(path, mode | 0o555)  # before listing it: the owner may not be able to enter it yet
+            todo.extend(path.iterdir())
+        elif path.is_file():
+            os.chmod(path, mode | 0o444 | (0o111 if mode & 0o100 else 0))
 
 
 def project_files(root: Path) -> list[str]:
