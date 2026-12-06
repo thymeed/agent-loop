@@ -2972,6 +2972,31 @@ def test_lead_and_reviewer_replies_are_read_without_their_reasoning():
     assert values["review"].startswith("APPROVED"), values["review"]
 
 
+def test_a_markdown_decorated_approval_counts_and_a_negated_one_does_not():
+    state = {"task": "t", "plan": "p", "work": "w", "tests_passed": True, "test_output": "ok"}
+    cases = {
+        "**APPROVED** The code is fine.": True,
+        "`APPROVED` fine": True,
+        "## Approved: fine": True,
+        "_approved_ fine": True,
+        "\n  **APPROVED**\nfine": True,
+        "APPROVED: fine": True,
+        "**REJECTED** the edge case fails": False,
+        "NOT APPROVED": False,
+        "**NOT APPROVED** yet": False,
+        "The result is APPROVED": False,
+        "": False,
+    }
+    for reply, expected in cases.items():
+        agent_nodes.MODELS["reviewer"] = FakeLLM(reply)
+        got = agent_nodes.reviewer(state)["approved"]
+        assert got is expected, (reply, got)
+    # A decorated approval is still only the model's opinion: a failed test run overrides it.
+    agent_nodes.MODELS["reviewer"] = FakeLLM("**APPROVED** looks right")
+    result = agent_nodes.reviewer({**state, "tests_passed": False, "test_output": "1 failed"})
+    assert result["approved"] is False and result["rejections"] == 1, result
+
+
 def _variants(*names):
     """Pin the prompt switches for one block, so the suite never depends on AGENT_LOOP_CONFIG."""
     return mock.patch.dict(agent_nodes.CONFIG, {"prompt_variants": list(names)})

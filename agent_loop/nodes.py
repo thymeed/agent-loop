@@ -234,7 +234,9 @@ def reviewer(s: State):
         )
     resp = trace.llm_call("reviewer", MODELS["reviewer"], msg)
     text = answer_text(resp)
-    model_ok = text.upper().startswith(APPROVED_TAG)
+    # The prompt asks for a reply that starts with the word, and models often write it as markdown
+    # ("**APPROVED** ..."). Only leading decoration is skipped, so "NOT APPROVED" is still a rejection.
+    model_ok = re.sub(r"^[\s*_`#>]+", "", text).upper().startswith(APPROVED_TAG)
     tests_ok = bool(s.get("tests_passed"))
     if model_ok and not tests_ok:
         text += "\n[check] Overridden: automated tests failed."
