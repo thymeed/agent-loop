@@ -4021,11 +4021,57 @@ def test_eval_preflight_ignores_proxies_from_the_environment():
 
     proxy = "http://10.9.9.9:3128"
     env = {k: proxy for k in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy")}
-    with mock.patch.dict(os.environ, env), mock.patch.object(evals.httpx, "get", get_like_httpx):
+    with mock.patch.dict(os.environ, env), mock.patch.object(evals.httpx, "get", get_like_httpx), \
+            mock.patch.dict(evals.CONFIG["models"], {"escalation": "ollama:qwen3:8b"}):  # no openai: server to ask
         os.environ.pop("NO_PROXY", None)
         os.environ.pop("no_proxy", None)
         evals.preflight()
     assert seen == [None], f"a proxy would receive the request: {seen}"
+
+
+def test_unreachable_servers_names_each_openai_server_that_does_not_answer():
+    up = _FakeModelServer()
+    loading = _FakeModelServer(statuses=[503] * 20)  # listening but not ready: does not count as answering
+    up.start()
+    loading.start()
+    try:
+        models = {"lead": "ollama:gemma3:4b", "worker": f"openai:w@{loading.url}",
+                  "reviewer": f"openai:r@{up.url}", "escalation": f"openai:big@{loading.url}"}
+        start = {"start": ["x.bat"], "ready_timeout": 5}
+        # no start command: both roles on the loading server are named, the one that answers and Ollama are not
+        assert evals.unreachable_servers(models, None) == [f"worker at {loading.url}", f"escalation at {loading.url}"]
+        # a start command covers the escalation role only: the worker's server must already be up
+        assert evals.unreachable_servers(models, start) == [f"worker at {loading.url}"]
+        # nothing to ask when no role uses openai:
+        assert evals.unreachable_servers({"lead": "ollama:a", "escalation": "ollama:b"}, None) == []
+        assert evals.unreachable_servers({"escalation": f"openai:big@{up.url}"}, None) == []
+    finally:
+        up.close()
+        loading.close()
+
+
+def test_preflight_stops_before_a_run_when_an_openai_server_is_down():
+    tags = mock.Mock(json=lambda: {"models": [{"name": n} for n in ("gemma3:4b", "qwen2.5-coder:7b")]})
+    asked = []
+
+    def unreachable(models, settings):
+        asked.append((dict(models), settings))
+        return ["worker at http://127.0.0.1:9/v1", "escalation at http://127.0.0.1:8080/v1"]
+
+    models = {"lead": "ollama:gemma3:4b", "worker": "ollama:qwen2.5-coder:7b",
+              "reviewer": "ollama:qwen2.5-coder:7b", "escalation": "openai:big@http://127.0.0.1:8080/v1"}
+    settings = {"start": ["x.bat"], "ready_timeout": 5}
+    with mock.patch.object(evals.httpx, "get", lambda url, **kw: tags), \
+            mock.patch.dict(evals.CONFIG, {"models": models, "escalation_server": settings}), \
+            mock.patch.object(evals, "unreachable_servers", unreachable):
+        try:
+            evals.preflight()
+            raise AssertionError("a down openai: server passed the preflight")
+        except SystemExit as exc:
+            assert "worker at http://127.0.0.1:9/v1" in str(exc) and "escalation at http://127.0.0.1:8080/v1" in str(exc), exc  # each one
+        assert asked == [(models, settings)], asked  # it asks about the configured roles and start setting
+        with mock.patch.object(evals, "unreachable_servers", lambda m, s: []):
+            evals.preflight()  # all up: passes
 
 
 if __name__ == "__main__":
