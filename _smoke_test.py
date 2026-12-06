@@ -2935,15 +2935,16 @@ def test_the_shipped_experiment_files_change_only_what_they_say():
     base = config.load_config(config.CONFIG_PATH, env={})
     results = {p.stem: config.load_config(config.CONFIG_PATH, env={"AGENT_LOOP_CONFIG": str(p)})
                for p in sorted(experiments.glob("*.yaml"))}
-    assert sorted(results) == ["control", "csvrow-bigger-worker", "csvrow-noplan", "csvrow-path",
-                               "csvrow-qwen3-worker", "think-capped", "think-default", "think-off"], sorted(results)
+    assert sorted(results) == ["control", "csvrow-bigger-escalation", "csvrow-bigger-worker", "csvrow-noplan",
+                               "csvrow-path", "csvrow-qwen3-worker", "think-capped", "think-default",
+                               "think-off"], sorted(results)
     # the adopted setting: the experiment found thinking off as good and about three times faster
     assert base["model_options"] == {"escalation": {"reasoning": False}}, base["model_options"]
     assert base["prompt_variants"] == [], "the default has no prompt variant"
     for name, cfg in results.items():
         if name not in ("csvrow-path", "csvrow-noplan"):  # pinned exactly by the csvrow test above
             assert cfg["prompt_variants"] == [], f"{name} must not switch on a prompt variant"
-        if name not in ("csvrow-qwen3-worker", "csvrow-bigger-worker"):
+        if name not in ("csvrow-qwen3-worker", "csvrow-bigger-worker", "csvrow-bigger-escalation"):
             assert cfg["models"] == base["models"], f"{name} must not change models"
         assert {k: v for k, v in cfg.items() if k not in ("model_options", "models", "prompt_variants", "override")} == \
             {k: v for k, v in base.items() if k not in ("model_options", "models", "prompt_variants", "override")}, \
@@ -2960,6 +2961,11 @@ def test_the_shipped_experiment_files_change_only_what_they_say():
         "the bigger-worker patch changes only the worker"
     assert big["models"]["worker"].startswith("openai:") and "@http://127.0.0.1:" in big["models"]["worker"], big["models"]["worker"]
     assert big["model_options"] == base["model_options"], "and no model options"
+    esc = results["csvrow-bigger-escalation"]
+    assert {r: m for r, m in esc["models"].items() if r != "escalation"} == \
+        {r: m for r, m in base["models"].items() if r != "escalation"}, "the bigger-escalation patch changes only the escalation role"
+    assert esc["models"]["escalation"].startswith("openai:") and "@http://127.0.0.1:" in esc["models"]["escalation"], esc["models"]["escalation"]
+    assert esc["model_options"] == {}, "the openai: role takes no options, so the patch clears the base's"
 
 
 def test_strip_think_removes_reasoning_but_nothing_else():
