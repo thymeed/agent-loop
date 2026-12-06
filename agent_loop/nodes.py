@@ -248,6 +248,7 @@ def reviewer(s: State):
 
 
 CAPPED_OUTCOME = "capped: hit the cap, auto-stopped"
+ACCEPTED_FLAGGED_OUTCOME = "accepted by `--resume` despite failing checks"
 
 
 def ask_tai(s: State):
@@ -273,6 +274,8 @@ def ask_tai(s: State):
             return {"plan": plan, "outcome": CAPPED_OUTCOME}
         return {"plan": plan, "outcome": f"stopped by owner: {text}"}
     if cmd in ACCEPT_WORDS:
+        if flagged:
+            return {"plan": plan, "outcome": f"{ACCEPTED_FLAGGED_OUTCOME}: {text}"}
         return {"plan": plan, "outcome": f"accepted by owner despite failing checks: {text}"}
     return {"plan": plan, "rejections": 0, "escalated": False}
 

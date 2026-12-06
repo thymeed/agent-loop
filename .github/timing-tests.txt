@@ -1,0 +1,54 @@
+# Tests in _smoke_test.py left out of the blocking run: they depend on a background run, a reader
+# thread or the dashboard's rate limit, or reach a real container or local check subprocess whose product
+# time limit the suite replaces with HANG_GUARD (300s). One name per line, then '#' and what it
+# does. .github/run_tests.py runs these only in the timing run, which never fails the build; a name
+# stays here until the owner promotes it.
+# The blocking run is not free of threads or processes: some of its tests serve the dashboard on
+# loopback from a thread (client timeout HANG_GUARD), and some run git, node, venv or the pytest
+# verifier with no time limit.
+
+# Threads, waits and the dashboard's rate limit
+test_a_paused_run_can_be_answered_from_the_dashboard  # background run; waits bounded by HANG_GUARD
+test_terminal_answer_still_works_and_wrong_or_stale_dashboard_replies_are_ignored  # background run; acts once input is drained; HANG_GUARD
+test_lines_typed_while_no_question_is_open_are_not_answers  # reader thread; waits bounded by HANG_GUARD
+test_owner_reply_endpoint_is_rate_limited_and_never_needs_a_get  # rate limit on a hand-moved clock; real local HTTP server
+test_answering_from_the_page_end_to_end_with_a_real_paused_run  # background run and HTTP server; waits bounded by HANG_GUARD
+
+# Real Docker: containers under HANG_GUARD; image build keeps the product's 600s limit
+test_real_docker_project_run_end_to_end_with_fake_models  # real containers
+test_real_docker_self_check_passes_and_really_detects_a_weak_container  # real self-check container
+test_real_docker_planted_startup_code_cannot_fake_a_pass_but_the_old_command_could  # real containers
+test_real_docker_project_sandbox  # real containers
+test_real_docker_sandbox_blocks_network_and_files  # real container
+
+# Real local subprocess under HANG_GUARD in place of test_timeout
+test_extract_code_and_run_tests  # checks.run_tests
+test_load_task_file  # checks.run_tests
+test_non_cp1252_code_and_output_do_not_crash_the_check  # checks.run_tests
+test_shipped_eval_tasks_are_satisfiable_but_not_already_solved  # checks.run_tests on the eval asserts
+test_guidance_reply_retries  # graph run, check node
+test_whole_reply_stop_and_accept_end_run  # graph run, check node
+test_stop_does_not_add_a_lap  # graph run, check node
+test_token_counts_sum_across_retries  # graph run, check node
+test_cap_run_does_not_leak_tests_into_later_runs  # graph run, check node
+test_flag_stop_at_the_cap_is_capped_not_an_owner_stop  # graph run, check node
+test_owner_stop_is_still_an_owner_stop  # graph run, check node
+test_flag_accept_is_unchanged  # graph run, check node
+test_typed_text_cannot_claim_the_capped_label  # graph run, check node
+test_flag_stop_survives_the_sqlite_checkpointer_on_continue  # graph run, check node
+test_run_survives_restart_via_sqlite  # graph run, check node
+test_escalation_rescues_a_stuck_run  # graph run, check node
+test_escalation_runs_once_per_cap_then_asks_owner  # graph run, check node
+test_no_escalation_without_a_configured_model  # graph run, check node
+test_run_eval_end_to_end_with_fake_models_and_no_leaked_paths  # eval run, check node
+test_run_eval_budget_stops_an_attempt_and_errors_do_not_stop_the_eval  # eval run, check node
+test_trace_records_what_each_model_was_asked_and_said  # traced graph run, check node
+test_trace_covers_pauses_owner_calls_errors_and_turns_off_afterwards  # traced graph run, check node
+test_trace_redacts_key_shaped_strings_and_cuts_huge_text  # traced graph run, check node
+test_dashboard_needs_the_token_the_right_host_and_only_allows_get  # traced graph run, check node
+test_dashboard_responses_carry_a_strict_policy_and_never_allow_cross_origin_reads  # traced graph run, check node
+test_dashboard_lists_runs_pages_traces_and_refuses_hostile_ids  # traced graph run, check node
+test_dashboard_serves_eval_reports_and_comparisons_by_validated_name  # eval run, check node
+test_dashboard_export_session_and_eval_stats_endpoints  # traced run and eval run, check node
+test_lead_and_reviewer_replies_are_read_without_their_reasoning  # graph run, check node
+test_no_plan_makes_no_lead_call_and_the_worker_is_told_none  # graph run, check node
