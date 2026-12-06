@@ -503,6 +503,7 @@ def test_escalation_to_a_non_ollama_model_unloads_ollama_before_the_call():
     try:
         agent_nodes.MODELS["escalation"] = Recorder()
         with mock.patch.dict(agent_nodes.CONFIG["models"], {"escalation": "openai:big@http://127.0.0.1:8080/v1"}), \
+                mock.patch.dict(agent_nodes.CONFIG, {"escalation_server": None}), \
                 mock.patch.object(agent_nodes, "unload_ollama_models", lambda: events.append("unload") or []):
             agent_nodes.escalate(state)
         assert events == ["unload", "call"], events  # the VRAM is freed before the big model starts
@@ -587,6 +588,324 @@ def test_unload_ollama_models_asks_ollama_to_drop_each_loaded_model():
         raise AssertionError("a request was made for a non-local Ollama")
     with mock.patch.dict(os.environ, {"OLLAMA_HOST": "http://192.0.2.1:11434"}), mock.patch.object(httpx, "Client", refuse):
         assert config.unload_ollama_models() == []
+
+
+class _FakeProc:
+    """What a launcher returns: poll() is None while it runs, else the exit code."""
+    def __init__(self, code=None):
+        self.code = code
+
+    def poll(self):
+        return self.code
+
+
+class _FakeModelServer:
+    """A server on 127.0.0.1 that lists its models: answers `statuses` in turn, then 200 for good."""
+    def __init__(self, statuses=()):
+        import http.server
+        import socket
+        import threading
+        with socket.socket() as probe:  # a free port; nothing listens on it until start()
+            probe.bind(("127.0.0.1", 0))
+            self.port = probe.getsockname()[1]
+        self.url = f"http://127.0.0.1:{self.port}/v1"
+        self.asked = []
+        statuses = list(statuses)
+        owner = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                owner.asked.append(self.path)
+                self.send_response(statuses.pop(0) if statuses else 200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        self._handler, self._threading, self._http = Handler, threading, http.server
+        self.httpd = None
+
+    def start(self):
+        if self.httpd is None:
+            self.httpd = self._http.HTTPServer(("127.0.0.1", self.port), self._handler)
+            self._threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def close(self):
+        if self.httpd is not None:
+            self.httpd.shutdown()
+            self.httpd.server_close()
+            self.httpd = None
+
+
+def _escalation_server(fake, *, launcher, stops, **extra):
+    """An EscalationServer wired to a fake launcher and a fake clock: sleeping moves the clock, nothing waits."""
+    from agent_loop.server import EscalationServer
+    now = [0.0]
+
+    def sleep(seconds):
+        now[0] += seconds
+    return EscalationServer(launch=launcher, stop=stops.append, sleep=sleep, clock=lambda: now[0],
+                            log_path=_SCRATCH / "escalation-server.log", **extra)
+
+
+_SPEC = "openai:big@{url}"
+_SETTINGS = {"start": ["start-polystrata.bat", "--run"], "ready_timeout": 30}
+
+
+def test_escalation_server_starts_when_down_waits_until_ready_and_stops_only_its_own():
+    fake = _FakeModelServer(statuses=[503, 503])  # loading: two "not ready" before it answers
+    started, stops = [], []
+
+    def launcher(argv, log_path):
+        started.append(argv)
+        fake.start()
+        return _FakeProc()
+    try:
+        server = _escalation_server(fake, launcher=launcher, stops=stops)
+        spec = _SPEC.format(url=fake.url)
+        server.ensure_up(spec, _SETTINGS)
+        assert started == [["start-polystrata.bat", "--run"]], started
+        assert fake.asked == ["/v1/models"] * 3, fake.asked  # 503, 503, then 200
+        server.ensure_up(spec, _SETTINGS)  # it answers now: not started a second time
+        assert len(started) == 1, started
+        proc = server.proc
+        server.shutdown()
+        assert stops == [proc], stops  # the loop started it, so the loop stops it
+        server.shutdown()
+        assert stops == [proc], stops  # and only once
+    finally:
+        fake.close()
+
+
+def test_escalation_server_started_by_the_owner_is_left_alone():
+    fake = _FakeModelServer()
+    fake.start()
+    started, stops = [], []
+    try:
+        server = _escalation_server(fake, launcher=lambda a, p: started.append(a) or _FakeProc(), stops=stops)
+        server.ensure_up(_SPEC.format(url=fake.url), _SETTINGS)
+        server.shutdown()
+    finally:
+        fake.close()
+    assert started == [] and stops == [], (started, stops)
+
+    # no `escalation_server` setting: nothing is asked and nothing is started (a down server fails at the call)
+    quiet = _FakeModelServer()
+    server = _escalation_server(quiet, launcher=lambda a, p: started.append(a) or _FakeProc(), stops=stops)
+    server.ensure_up(_SPEC.format(url=quiet.url), None)
+    assert started == [] and quiet.asked == [], (started, quiet.asked)
+
+
+def test_escalation_server_failed_start_is_an_infrastructure_error():
+    from agent_loop.server import InfrastructureError
+    spec_for = lambda fake: _SPEC.format(url=fake.url)
+
+    # never answers (up but always "loading"): a timeout, and the process the loop started is stopped
+    fake, stops = _FakeModelServer(statuses=[503] * 200), []
+    fake.start()
+    proc = _FakeProc()
+    server = _escalation_server(fake, launcher=lambda a, p: proc, stops=stops)
+    try:
+        server.ensure_up(spec_for(fake), _SETTINGS)
+        raise AssertionError("a server that never answers was accepted")
+    except InfrastructureError as exc:
+        assert "did not answer within 30 s" in str(exc), exc
+    assert stops == [proc] and server.proc is None, (stops, server.proc)
+
+    # the launcher exits with an error before the server answers
+    stops = []
+    server = _escalation_server(fake, launcher=lambda a, p: _FakeProc(code=3), stops=stops)
+    try:
+        server.ensure_up(spec_for(fake), _SETTINGS)
+        raise AssertionError("a launcher that failed was accepted")
+    except InfrastructureError as exc:
+        assert "exited with code 3" in str(exc), exc
+    assert server.proc is None
+
+    # the launcher cannot run at all
+    def missing(argv, log_path):
+        raise FileNotFoundError("no such file")
+    server = _escalation_server(fake, launcher=missing, stops=[])
+    try:
+        server.ensure_up(spec_for(fake), _SETTINGS)
+        raise AssertionError("a launcher that could not run was accepted")
+    except InfrastructureError as exc:
+        assert "FileNotFoundError" in str(exc), exc
+
+    fake.close()
+
+    # a launcher that exits 0 and leaves the server running is fine once the server answers
+    ready = _FakeModelServer(statuses=[503])
+    try:
+        server = _escalation_server(ready, launcher=lambda a, p: ready.start() or _FakeProc(code=0), stops=[])
+        server.ensure_up(spec_for(ready), _SETTINGS)
+    finally:
+        ready.close()
+
+
+def test_escalation_server_is_started_again_when_it_died_and_stopped_when_the_process_ends():
+    fake = _FakeModelServer()
+    procs, registered = [], []
+
+    def launcher(argv, log_path):
+        procs.append(_FakeProc())
+        fake.start()
+        return procs[-1]
+    try:
+        server = _escalation_server(fake, launcher=launcher, stops=[], register=registered.append)
+        spec = _SPEC.format(url=fake.url)
+        server.ensure_up(spec, _SETTINGS)
+        assert registered == [server.shutdown], registered  # the stop at process exit is set up when it starts it
+        server.ensure_up(spec, _SETTINGS)
+        assert len(procs) == 1 and len(registered) == 1, (procs, registered)  # it answers: nothing new
+
+        for code in (1, 0):  # the process died (any code) and the server is gone: start it again
+            fake.close()
+            procs[-1].code = code
+            before = len(procs)
+            server.ensure_up(spec, _SETTINGS)
+            assert len(procs) == before + 1, (code, procs)
+    finally:
+        fake.close()
+
+    # a server that already answers is not ours, so no stop is set up for it
+    up, registered = _FakeModelServer(), []
+    up.start()
+    try:
+        _escalation_server(up, launcher=None, stops=[], register=registered.append).ensure_up(_SPEC.format(url=up.url), _SETTINGS)
+    finally:
+        up.close()
+    assert registered == [], registered
+
+
+def test_escalation_server_only_talks_to_this_machine_and_ignores_proxies():
+    import httpx
+    from agent_loop import server as server_mod
+    calls = []
+    guarded = _escalation_server(None, launcher=lambda a, p: calls.append("launch"), stops=[])
+    guarded._answers = lambda url: calls.append(url) or False
+    try:
+        guarded.ensure_up("openai:big@http://example.com/v1", _SETTINGS)
+        raise AssertionError("an address that is not this machine was accepted")
+    except ValueError:
+        pass
+    assert calls == [], calls  # not asked, not started
+
+    # a proxy in the environment must not see the readiness ask: it goes straight to the fake server
+    fake = _FakeModelServer()
+    fake.start()
+    seen = []
+    try:
+        proxy = "http://127.0.0.1:9"  # nothing listens here; a request routed through it would fail
+        env = {k: proxy for k in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy")}
+        with mock.patch.dict(os.environ, env):
+            os.environ.pop("NO_PROXY", None)
+            os.environ.pop("no_proxy", None)
+            assert server_mod.answers(fake.url) is True
+    finally:
+        fake.close()
+
+
+def test_config_local_yaml_is_layered_between_config_yaml_and_the_experiment_patch():
+    from agent_loop import config
+    folder = _SCRATCH / "local-layer"
+    folder.mkdir()
+    base, local, patch = folder / "config.yaml", folder / "config.local.yaml", folder / "patch.yaml"
+    base.write_text("max_rejections: 3\ntest_timeout: 15\nnum_ctx: 4096\n", encoding="utf-8")
+    patch.write_text("test_timeout: 99\n", encoding="utf-8")
+    env = {"AGENT_LOOP_CONFIG": str(patch)}
+
+    none = config.load_config(base, env={})
+    assert none["local_config"] is False and none["escalation_server"] is None, none
+
+    local.write_text("max_rejections: 5\ntest_timeout: 40\nescalation_server: {start: ['secret-path.bat']}\n",
+                     encoding="utf-8")
+    got = config.load_config(base, env=env)
+    assert got["local_config"] is True
+    assert got["max_rejections"] == 5, got            # local over config.yaml
+    assert got["test_timeout"] == 99, got             # the experiment patch over local
+    assert got["num_ctx"] == 4096, got                # untouched settings stay
+    assert got["escalation_server"]["start"] == ["secret-path.bat"], got  # auto-start works with a patch
+    assert got["override"] == "patch.yaml", got       # the patch name is still the only override recorded
+
+    # the run report says the local file was loaded and nothing more: no contents, no path
+    with mock.patch.dict(evals.CONFIG, {"local_config": True, "escalation_server": got["escalation_server"]}):
+        report = evals.new_report("x", 1, None)
+    assert report["config"]["local_config"] is True, report["config"]
+    assert "secret-path" not in str(report) and "config.local" not in str(report), report
+
+
+def test_escalation_starts_the_server_first_then_unloads_ollama_then_calls():
+    from agent_loop.server import InfrastructureError
+    events = []
+
+    class Recorder:
+        def invoke(self, _msg):
+            events.append("call")
+            return SimpleNamespace(content=GOOD, usage_metadata={"input_tokens": 1, "output_tokens": 1, "total_tokens": 2})
+
+    class FakeServer:
+        def __init__(self, fail=False):
+            self.fail = fail
+
+        def ensure_up(self, spec, settings):
+            events.append(("server", spec, settings))
+            if self.fail:
+                raise InfrastructureError("did not answer")
+
+    spec, settings = "openai:big@http://127.0.0.1:8080/v1", {"start": ["x.bat"], "ready_timeout": 5}
+    state = {"task": "is_palindrome", "plan": "1. Do it"}
+    saved = agent_nodes.MODELS.get("escalation")
+    try:
+        agent_nodes.MODELS["escalation"] = Recorder()
+        with mock.patch.dict(agent_nodes.CONFIG["models"], {"escalation": spec}), \
+                mock.patch.dict(agent_nodes.CONFIG, {"escalation_server": settings}), \
+                mock.patch.object(agent_nodes, "unload_ollama_models", lambda: events.append("unload") or []):
+            with mock.patch.object(agent_nodes, "SERVER", FakeServer()):
+                agent_nodes.escalate(state)
+            assert events == [("server", spec, settings), "unload", "call"], events
+
+            events.clear()  # a failed start stops the escalation before Ollama is touched or the model called
+            with mock.patch.object(agent_nodes, "SERVER", FakeServer(fail=True)):
+                try:
+                    agent_nodes.escalate(state)
+                    raise AssertionError("a failed start was ignored")
+                except InfrastructureError:
+                    pass
+            assert events == [("server", spec, settings)], events
+        events.clear()  # an Ollama escalation model never needs the server
+        with mock.patch.dict(agent_nodes.CONFIG["models"], {"escalation": "ollama:qwen3:8b"}), \
+                mock.patch.object(agent_nodes, "SERVER", FakeServer(fail=True)):
+            agent_nodes.escalate(state)
+        assert events == ["call"], events
+    finally:
+        if saved is None:
+            agent_nodes.MODELS.pop("escalation", None)
+        else:
+            agent_nodes.MODELS["escalation"] = saved
+
+
+def test_escalation_server_setting_is_checked_when_the_config_loads():
+    from agent_loop import config
+    base = _SCRATCH / "esc-server-config.yaml"
+
+    def load(text):
+        base.write_text(text, encoding="utf-8")
+        return config.load_config(base, env={})
+
+    assert load("models: {lead: 'ollama:a'}\n")["escalation_server"] is None  # off unless named
+    loaded = load("escalation_server: {start: ['x.bat', '--run']}\n")["escalation_server"]
+    assert loaded == {"start": ["x.bat", "--run"], "ready_timeout": 300}, loaded
+    for bad in ("escalation_server: x.bat", "escalation_server: {start: x.bat}", "escalation_server: {start: []}",
+                "escalation_server: {start: ['x.bat', 3]}", "escalation_server: {start: ['x.bat'], ready_timeout: 0}",
+                "escalation_server: {start: ['x.bat'], ready_timeout: true}",
+                "escalation_server: {start: ['x.bat'], redy_timeout: 5}"):
+        try:
+            load(bad + "\n")
+            raise AssertionError(f"accepted: {bad}")
+        except ValueError:
+            pass
 
 
 def _project(tmp, files):

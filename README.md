@@ -58,6 +58,27 @@ A null for a role that has no model is an error, so a misspelled role name canno
 Before an escalation call to an `openai:` model, the loop asks this machine's Ollama to unload the models it has loaded
 (`keep_alive: 0`), because they hold VRAM the other server needs; if Ollama cannot be reached, the run goes on.
 
+**Starting the server on demand.** Set `escalation_server` and the loop starts the server itself when it
+is down. Before an escalation to an `openai:` model, if `<address>/models` does not answer with HTTP 200,
+the loop runs `start` (the command, then its arguments), waits until that address answers, then unloads
+Ollama and makes the call. `ready_timeout` is the wait in seconds (default 300). The server stays up until
+the process ends (one `loop.py` or `evals.py` command) and is stopped then, with the processes it started,
+only if the loop started it; a server you started yourself is never stopped. If the command cannot run, exits
+with an error before the server answers, or the timeout passes, the run ends with an `InfrastructureError`
+(an eval attempt is counted as an error, not a failed attempt). A launcher that exits with code 0 is not an error, since it
+may have left the server running; the loop cannot stop a server started that way. The server's output goes to
+`runs/escalation-server.log`. The setting is off unless named. Your command holds a local path, so put it in
+`config.local.yaml` next to `config.yaml`; git ignores that file and the loop loads it by itself when it exists.
+It is layered after `config.yaml` and before the `AGENT_LOOP_CONFIG` patch, so the automatic start works
+with an experiment patch too (a key in the patch wins over the same key in `config.local.yaml`). An eval
+report records `local_config: true` when the file was loaded, and nothing from it:
+
+```yaml
+escalation_server:
+  start: ["C:\\path\\to\\your\\start-polystrata.bat"]
+  ready_timeout: 300
+```
+
 ## Run
 
 ```powershell
