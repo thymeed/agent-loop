@@ -176,4 +176,33 @@ def make_llm(spec: str, options: dict | None = None):
     raise ValueError(f"unknown provider {provider!r} in {spec!r}")
 
 
+def unload_ollama_models() -> list[str]:
+    """Ask Ollama to unload every model it has loaded; returns the names it was asked to unload.
+
+    Ollama keeps a model in VRAM for minutes after its last call. When the escalation model is served by
+    another process on the same GPU (an `openai:` server such as PolyStrata), those models hold memory it
+    needs, and it runs slower. Best effort: Ollama down, not on this machine, or any error leaves the models
+    loaded and the run goes on. Only this machine's Ollama is asked (127.0.0.1, ::1 or localhost)."""
+    import httpx
+    from urllib.parse import urlsplit
+    host = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434")
+    if "://" not in host:
+        host = "http://" + host
+    unloaded: list[str] = []
+    try:
+        parts = urlsplit(host)
+        if parts.hostname not in (*LOOPBACK_HOSTS, "localhost"):
+            return unloaded
+        base = f"{parts.scheme}://{parts.netloc}"
+        # trust_env=False: same reason as the ChatOllama client, no proxy from the environment.
+        with httpx.Client(trust_env=False, timeout=5) as client:
+            loaded = [m["name"] for m in client.get(f"{base}/api/ps").json().get("models", [])]
+            for name in loaded:
+                client.post(f"{base}/api/generate", json={"model": name, "keep_alive": 0}).raise_for_status()
+                unloaded.append(name)
+    except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    return unloaded
+
+
 CONFIG = load_config()

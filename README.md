@@ -43,6 +43,8 @@ and the client ignores proxy settings in the environment, so it sends prompts an
 `model_options` are Ollama's and are refused for these roles. Example: `experiments/csvrow-bigger-worker.yaml`.
 A role that already has options in `config.yaml` (the escalation role does) also needs `model_options: {escalation: null}`
 in the patch, which clears them. A null for a role that has no model is an error, so a misspelled role name cannot pass silently.
+Before an escalation call to an `openai:` model, the loop asks this machine's Ollama to unload the models it has loaded
+(`keep_alive: 0`), because they hold VRAM the other server needs; if Ollama cannot be reached, the run goes on.
 
 ## Run
 
