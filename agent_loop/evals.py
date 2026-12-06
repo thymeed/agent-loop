@@ -74,7 +74,7 @@ def new_report(label: str, attempts: int, budget: int | None) -> dict:
         "label": label,
         "started": time.strftime("%Y-%m-%d %H:%M:%S"),
         "config": {"models": dict(CONFIG["models"]), "model_options": dict(CONFIG["model_options"]),
-                   "override": CONFIG["override"], "num_ctx": CONFIG["num_ctx"],
+                   "override": CONFIG["override"], "local_config": CONFIG["local_config"], "num_ctx": CONFIG["num_ctx"],
                    "max_rejections": CONFIG["max_rejections"], "sandbox": CONFIG["sandbox"],
                    "prompt_variants": list(CONFIG["prompt_variants"])},
         "attempts": attempts,

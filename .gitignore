@@ -6,3 +6,4 @@ runs/
 *.sqlite
 .pytest_cache/
 .scratch/
+config.local.yaml

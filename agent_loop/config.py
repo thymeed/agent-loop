@@ -15,6 +15,7 @@ DEFAULTS = {
         "reviewer": "ollama:qwen2.5-coder:7b",
     },
     "model_options": {},
+    "escalation_server": None,
     "prompt_variants": [],
     "max_rejections": 3,
     "test_timeout": 15,
@@ -29,6 +30,7 @@ DEFAULTS = {
     "project_test_timeout": 120,
 }
 
+LOCAL_CONFIG_NAME = "config.local.yaml"
 CONFIG_PATH = Path(__file__).resolve().parent.parent / "config.yaml"
 DEFAULT_CONFIG_PATH = CONFIG_PATH
 
@@ -105,18 +107,38 @@ def _check_prompt_variants(cfg: dict) -> None:
             raise ValueError(f"unknown prompt variant {name!r} (allowed: {allowed})")
 
 
+def _check_escalation_server(cfg: dict) -> None:
+    """`escalation_server` is off (null) or {start: [command, args...], ready_timeout: seconds}."""
+    server = cfg["escalation_server"]
+    if server is None:
+        return
+    if not isinstance(server, dict) or set(server) - {"start", "ready_timeout"}:
+        raise ValueError("escalation_server must be a mapping with only 'start' and 'ready_timeout'")
+    start = server.get("start")
+    if not (isinstance(start, list) and start and all(isinstance(a, str) and a for a in start)):
+        raise ValueError("escalation_server.start must be a list: the command, then its arguments")
+    timeout = server.setdefault("ready_timeout", 300)
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+        raise ValueError(f"escalation_server.ready_timeout must be a number of seconds above 0, got {timeout!r}")
+
+
 def load_config(path: Path = CONFIG_PATH, env=None) -> dict:
     cfg = {**DEFAULTS, "models": dict(DEFAULTS["models"]),
            "model_options": {role: dict(o) for role, o in DEFAULTS["model_options"].items()},
            "prompt_variants": list(DEFAULTS["prompt_variants"])}
     if path.exists():
         _layer(cfg, path)
+    local = path.with_name(LOCAL_CONFIG_NAME)  # machine-specific settings, ignored by git: layered before the patch
+    cfg["local_config"] = local.is_file()  # only the fact is recorded, never the file or its path
+    if cfg["local_config"]:
+        _layer(cfg, local)
     override = override_path(env)
     if override is not None:
         _layer(cfg, override)
     cfg["override"] = override.name if override else None
     _check_model_options(cfg)
     _check_prompt_variants(cfg)
+    _check_escalation_server(cfg)
     if cfg["sandbox"] not in ("docker", "local"):
         raise ValueError(f"sandbox must be 'docker' or 'local', got {cfg['sandbox']!r}")
     if cfg["sandbox"] == "local" and (os.environ if env is None else env).get("AGENT_LOOP_ALLOW_LOCAL") != "1":

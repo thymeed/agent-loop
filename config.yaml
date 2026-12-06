@@ -12,6 +12,10 @@ models:
   # Delete the line to turn escalation off.
   escalation: "openai:qwen3.6-35b-a3b-ud-q3_k_m@http://127.0.0.1:8080/v1"
 
+# Optional, off by default: start the escalation server when it is down (README, "Starting the server on
+# demand"). The command holds a local path, so it belongs in the gitignored config.local.yaml, not here:
+#   escalation_server: {start: ["C:\\path\\to\\start-polystrata.bat"], ready_timeout: 300}
+
 # Per-role model options (only reasoning, num_predict and temperature are accepted, and only for
 # ollama roles: the openai provider takes none, so the escalation role has none now). With the old
 # Ollama escalation, thinking OFF made attempts about three times faster and rescued no fewer of them
