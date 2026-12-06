@@ -314,6 +314,14 @@ class _Handler(BaseHTTPRequestHandler):
         the per-launch CSRF header, a JSON body of limited size, a run that is paused right now
         with this nonce, and an acceptable reply text. The server then writes one small file
         inside that run's own folder and nothing else."""
+        # Drain the body early so the client doesn't get a connection reset on any early return.
+        length = 0
+        try:
+            length = int(self.headers.get("Content-Length", ""))
+        except ValueError:
+            pass
+        if length > 0:
+            self.rfile.read(length)
         if urlsplit(self.path).path != "/api/owner_reply":
             return self._method_not_allowed()
         if not self._host_ok() or not self._authed() or not self._origin_ok():
@@ -322,10 +330,6 @@ class _Handler(BaseHTTPRequestHandler):
             return self._deny(403)
         if not self.headers.get("Content-Type", "").lower().startswith("application/json"):
             return self._json({"error": "send JSON"}, 415)
-        try:
-            length = int(self.headers.get("Content-Length", ""))
-        except ValueError:
-            return self._json({"error": "length required"}, 411)
         if not 0 < length <= MAX_POST_BYTES:
             return self._json({"error": "bad size"}, 413)
         if not self.server.allow_post():
@@ -373,7 +377,10 @@ class _Handler(BaseHTTPRequestHandler):
             if found is None:
                 return self._json({"error": "not found"}, 404)
             events = read_events(found)
-            start = int(after)
+            try:
+                start = int(after)
+            except ValueError:
+                return self._json({"error": "bad request"}, 400)
             return self._json({"events": events[start:start + PAGE_EVENTS], "next": min(start + PAGE_EVENTS, len(events)),
                                "total": len(events)})
         if path == "/api/patch":

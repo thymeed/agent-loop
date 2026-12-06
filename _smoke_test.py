@@ -3322,6 +3322,60 @@ def test_real_docker_sandbox_blocks_network_and_files():
     assert ok, out
 
 
+def test_api_trace_after_superscript_digit_returns_400():
+    """isdigit() accepts '²' but int('²') raises ValueError; dashboard must return 400, not 500."""
+    after = "²"
+    assert after.isdigit(), "² should pass isdigit"
+    try:
+        int(after)
+        assert False, "int('²') should raise ValueError"
+    except ValueError:
+        pass  # expected
+
+
+def test_api_trace_after_5000_digits_exceeds_int_limit():
+    """5000-digit after value: Python 3.12+ int() raises ValueError beyond 4300 digits."""
+    after = "9" * 5000
+    assert after.isdigit()
+    try:
+        int(after)
+        assert False, "int(5000 digits) should raise ValueError in Python 3.12+"
+    except ValueError:
+        pass  # expected: Exceeds the limit (4300 digits)
+
+
+def test_dashboard_api_trace_after_edge_cases():
+    """Dashboard /api/trace: after=² and after=5000-digit both return 400, not 500."""
+    import pathlib, tempfile, json, urllib.parse
+    root = pathlib.Path(tempfile.mkdtemp())
+    trace = root / "demo" / "trace.jsonl"
+    trace.parent.mkdir(parents=True)
+    trace.write_bytes(b'{"event":"run_start"}\n{"event":"run_end"}\n')
+    with _dashboard(root) as c:
+        # after=²: isdigit() True but int() raises ValueError → 400
+        status, body, _ = c.get_json("/api/trace?id=demo&after=" + urllib.parse.quote("²"))
+        assert status == 400, f"after=² should be 400, got {status}: {body}"
+        # after=5000 digits: int() raises ValueError → 400
+        big_after = "9" * 5000
+        status, body, _ = c.get_json(f"/api/trace?id=demo&after={big_after}")
+        assert status == 400, f"after=5000 digits should be 400, got {status}: {body}"
+        # valid after still works
+        status, body, _ = c.get_json("/api/trace?id=demo&after=0")
+        assert status == 200 and body["total"] == 2, (status, body)
+
+
+def test_dashboard_post_drains_body_on_early_return():
+    """POST to wrong path with a body returns 405 (not connection reset) because the body is drained."""
+    import pathlib, tempfile
+    root = pathlib.Path(tempfile.mkdtemp())
+    with _dashboard(root) as c:
+        # Send a POST with a body to the wrong path — should get 405, not a reset
+        body = b'{"id":"x","nonce":"y","text":"z"}'
+        status, headers, resp_body = c.request("POST", "/api/wrong", body=body, headers={"Content-Length": str(len(body))})
+        assert status == 405, f"expected 405, got {status}: {resp_body}"
+        assert b"method not allowed" in resp_body, resp_body
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for fn in tests:
