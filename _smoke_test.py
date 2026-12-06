@@ -237,8 +237,8 @@ def test_flag_accept_is_unchanged():
     from agent_loop import runs
     install()
     run = cli.run("is_palindrome", tests=checks.IMPOSSIBLE_TESTS, resume_with="accept", thread="flag-accept")
-    assert run["outcome"] == "accepted by owner despite failing checks: accept", run["outcome"]
-    assert runs.result_label(run) == "accepted by owner despite failing checks", run
+    assert run["outcome"] == "accepted by `--resume` despite failing checks: accept", run["outcome"]
+    assert runs.result_label(run) == "accepted by `--resume` despite failing checks", run
 
 
 def test_typed_text_cannot_claim_the_capped_label():
