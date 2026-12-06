@@ -44,7 +44,8 @@ POST_INTERVAL = 1.0          # seconds between writes the server will even consi
 STALE_AFTER = 15 * 60        # a run with no end and no activity this long is "stopped"
 MAX_PATCH_BYTES = 500_000
 
-_RUN_ID = re.compile(r"[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+){0,3}")
+# each part is at most 255 characters, the longest file name the usual filesystems hold
+_RUN_ID = re.compile(r"[A-Za-z0-9._-]{1,255}(?:/[A-Za-z0-9._-]{1,255}){0,3}")
 _EVAL_FILE = re.compile(r"[A-Za-z0-9._-]+\.json")
 
 
@@ -52,8 +53,11 @@ def trace_path(root: Path, ident: str) -> Path | None:
     """runs/<id>/trace.jsonl for a plain id, or None. The id never leaves `root`."""
     if not _RUN_ID.fullmatch(ident or "") or ".." in ident:
         return None
-    path = (root / ident / "trace.jsonl").resolve()
-    if root.resolve() not in path.parents or not path.is_file():
+    try:
+        path = (root / ident / "trace.jsonl").resolve()
+        if root.resolve() not in path.parents or not path.is_file():
+            return None
+    except OSError:  # e.g. a shorter name limit than ours: there is no such run
         return None
     return path
 

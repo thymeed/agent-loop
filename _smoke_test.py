@@ -1684,6 +1684,25 @@ def test_dashboard_lists_runs_pages_traces_and_refuses_hostile_ids():
         assert b"TOP SECRET" not in c.request("GET", "/api/trace?id=" + outside)[2]
 
 
+def test_a_run_id_the_filesystem_cannot_hold_is_not_found():
+    from agent_loop import dashboard
+    root = pathlib.Path(tempfile.mkdtemp())
+    longest = "a" * 80  # the longest id runs.py accepts
+    (root / longest).mkdir()
+    (root / longest / "trace.jsonl").write_bytes(b"")
+    assert dashboard.trace_path(root, longest) == (root / longest / "trace.jsonl").resolve()
+    # too long for a file name: refused by the pattern, before the filesystem is asked
+    with mock.patch.object(pathlib.Path, "resolve", side_effect=AssertionError("filesystem was asked")):
+        for ident in ("x" * 256, "x" * 400, longest + "/" + "x" * 256):
+            assert dashboard.trace_path(root, ident) is None, len(ident)
+    # a filesystem that refuses the name anyway is "not found", not a server error
+    with mock.patch.object(pathlib.Path, "is_file", side_effect=OSError(36, "File name too long")):
+        assert dashboard.trace_path(root, longest) is None
+    # OSError from resolve() itself is also "not found"
+    with mock.patch.object(pathlib.Path, "resolve", side_effect=OSError(36, "File name too long")):
+        assert dashboard.trace_path(root, longest) is None
+
+
 def test_dashboard_shows_a_run_that_is_still_being_written():
     import pathlib, tempfile
     root = pathlib.Path(tempfile.mkdtemp())
