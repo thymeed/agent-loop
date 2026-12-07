@@ -225,7 +225,8 @@ What it shows, and what it does not:
 - No variant was shown to help, so all three were dropped. Nothing changed in the defaults.
 - Moving the example path removed the stray-file writes but not the low pass rate. Dropping the
   plan, or switching the worker to `qwen3:8b`, did not help either.
-- Model size is a likely limit (a 4B lead and a 7B coder). This was not tested directly.
+- Model size is a likely limit (a 4B lead and a 7B coder). This was not tested in these runs; see
+  "csvrow findings (2026-12-06)" below.
 - The raw reports are in `runs/evals/`, which is not committed, so readers cannot check these
   numbers from the repository. The design file `experiments/csvrow-design.md` is the committed
   record.
@@ -289,6 +290,50 @@ requirements: ['six==1.17.0']       # optional; installed at image build time on
   from the project directory.
 - Limits: Python and pytest only; small models often fail the whole-file format on
   large files; the worker sees about `max_context_chars` of the project per prompt.
+
+### csvrow findings (2026-12-06): was model size the limit?
+
+Question: the 2026-10-30 runs left open whether the 4B lead and 7B coder were the limit on `csvrow`.
+Two runs on `csvrow` only, 10 attempts each, gave the 35B (Qwen3.6-35B-A3B, Q3_K_M, served by PolyStrata on
+this machine) the worker role in one and only the escalation attempt in the other. The control was the
+unchanged config. The rule was written before the runs (`experiments/csvrow-bigger-worker.md`,
+`experiments/csvrow-bigger-escalation.md`): drop a variant that passes 2 or fewer more attempts than the
+control, repeat (10 more attempts each) at 3 to 5 more, make it a candidate at 6 or more, and a candidate
+must also run the other five tasks 3 times each and lose no more than one pass in total against the baseline.
+The last row of the table came later and was not part of that plan.
+
+| Variant | Passes /10 | Escalations, then passes | Mean s | Mean tokens |
+|---------|------------|--------------------------|--------|-------------|
+| control (7B worker, `qwen3:8b` escalation, thinking off) | 1 | 9, then 0 | 35.7 | 10,259 |
+| 35B as the worker | 10 | 0 | 163.0 | 17,294 |
+| 35B as the escalation only | 10 | 10, then 10 | 146.8 | 19,504 |
+| `qwen3:8b` escalation, thinking on, capped at 12,288 output tokens, context 16,384 (later run) | 1 | 8, then 0 | 217.0 | 17,730 |
+
+Both 35B variants are 9 passes above the control, so both were candidates. The other five tasks with the 35B
+escalation, 3 attempts each, passed 15 of 15 (the baseline for the same five was 13 of 15), so the
+escalation variant became the default (`experiments/csvrow-bigger-escalation.md` has the decision and its
+caveats). A later run of the default config on all six tasks, 3 attempts each, passed 16 of 18 (`csvrow` 2/3,
+`slugify` 2/3, the other four 3/3 each), with 7 escalations and 5 escalation passes.
+
+What it shows, and what it does not:
+
+- On this task and these 11 tests, the 35B passes where the 7B and the 8B do not, even when it only gets the
+  one escalation attempt. So the models were a limit on `csvrow`, and one 35B call at the escalation step was
+  enough in all 10 `csvrow` attempts, so the big model is not needed on every lap. It was not enough every
+  time on the full run: 5 of its 7 escalations passed.
+- Size and thinking are not separated. The control's escalation ran with thinking off and the 35B runs with
+  its server's own thinking budget. The `qwen3:8b` run with thinking on is not a clean test of either: 7 of
+  its 8 escalation calls ended at exactly 12,288 output tokens (the eighth used 10,827), and it is a
+  different model family and quantization from the 35B.
+- 10 of 10 means 10 of 10 on the 11 tests. Each of the ten escalation patches matches Python's `csv` module on
+  23 of 25 test inputs and differs on the same two (`''` and `a"b,c`).
+- The price is time and a server: mean seconds per attempt on `csvrow` went from 35.7 to 146.8, and the
+  default escalation needs PolyStrata on 127.0.0.1:8080 (it can be started on demand; see "Starting the
+  server on demand").
+- The samples are small: one task, one machine, 10 attempts per variant, and 3 per task on the other five,
+  where one flipped attempt moves a task by 33 points. The 16 of 18 run is not a measured change from the
+  earlier 15 of 15 and 10 of 10.
+- The raw reports are in `runs/evals/`, which is not committed. The design notes, with dated result notes, are.
 
 ## Evals
 
