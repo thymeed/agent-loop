@@ -18,7 +18,7 @@ from pathlib import Path
 
 import httpx
 
-from . import runs, server
+from . import paired, runs, server
 from .cli import expand_task_files, run
 from .config import CONFIG
 from .tasks import load_task
@@ -185,7 +185,7 @@ def compare(a: dict, b: dict) -> str:
     n = min(a.get("attempts") or 1, b.get("attempts") or 1)
     lines.append(f"With {n} attempt(s) per task one flipped attempt moves a task by {100 // n}%; "
                  "treat differences of that size as noise and repeat before trusting them.")
-    return "\n".join(lines)
+    return "\n".join(lines) + "\n\n" + paired.format_paired(a, b)
 
 
 def missing_models(config_models: dict[str, str], tags: dict) -> list[str]:

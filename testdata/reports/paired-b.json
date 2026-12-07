@@ -1,0 +1,217 @@
+{
+ "label": "B",
+ "started": "2026-01-01 00:00:00",
+ "attempts": 6,
+ "budget": null,
+ "finished": true,
+ "results": [
+  {
+   "task": "mixed",
+   "attempt": 6,
+   "passed": false,
+   "result": "capped",
+   "laps": 1,
+   "escalated": false,
+   "tokens": {
+    "worker": 100
+   },
+   "total_tokens": 100,
+   "seconds": 10.0
+  },
+  {
+   "task": "mixed",
+   "attempt": 5,
+   "passed": true,
+   "result": "approved",
+   "laps": 1,
+   "escalated": false,
+   "tokens": {
+    "worker": 100
+   },
+   "total_tokens": 100,
+   "seconds": 10.0
+  },
+  {
+   "task": "mixed",
+   "attempt": 4,
+   "passed": true,
+   "result": "approved",
+   "laps": 1,
+   "escalated": false,
+   "tokens": {
+    "worker": 100
+   },
+   "total_tokens": 100,
+   "seconds": 10.0
+  },
+  {
+   "task": "mixed",
+   "attempt": 3,
+   "passed": true,
+   "result": "approved",
+   "laps": 1,
+   "escalated": false,
+   "tokens": {
+    "worker": 100
+   },
+   "total_tokens": 100,
+   "seconds": 10.0
+  },
+  {
+   "task": "mixed",
+   "attempt": 2,
+   "passed": false,
+   "result": "capped",
+   "laps": 1,
+   "escalated": false,
+   "tokens": {
+    "worker": 100
+   },
+   "total_tokens": 100,
+   "seconds": 10.0
+  },
+  {
+   "task": "mixed",
+   "attempt": 1,
+   "passed": false,
+   "result": "capped",
+   "laps": 1,
+   "escalated": false,
+   "tokens": {
+    "worker": 100
+   },
+   "total_tokens": 100,
+   "seconds": 10.0
+  },
+  {
+   "task": "hard",
+   "attempt": 5,
+   "passed": true,
+   "result": "approved",
+   "laps": 1,
+   "escalated": false,
+   "tokens": {
+    "worker": 100
+   },
+   "total_tokens": 100,
+   "seconds": 10.0
+  },
+  {
+   "task": "hard",
+   "attempt": 4,
+   "passed": true,
+   "result": "approved",
+   "laps": 1,
+   "escalated": false,
+   "tokens": {
+    "worker": 100
+   },
+   "total_tokens": 100,
+   "seconds": 10.0
+  },
+  {
+   "task": "hard",
+   "attempt": 3,
+   "passed": true,
+   "result": "approved",
+   "laps": 1,
+   "escalated": false,
+   "tokens": {
+    "worker": 100
+   },
+   "total_tokens": 100,
+   "seconds": 10.0
+  },
+  {
+   "task": "hard",
+   "attempt": 2,
+   "passed": true,
+   "result": "approved",
+   "laps": 1,
+   "escalated": false,
+   "tokens": {
+    "worker": 100
+   },
+   "total_tokens": 100,
+   "seconds": 10.0
+  },
+  {
+   "task": "hard",
+   "attempt": 1,
+   "passed": true,
+   "result": "approved",
+   "laps": 1,
+   "escalated": false,
+   "tokens": {
+    "worker": 100
+   },
+   "total_tokens": 100,
+   "seconds": 10.0
+  },
+  {
+   "task": "easy",
+   "attempt": 5,
+   "passed": true,
+   "result": "approved",
+   "laps": 1,
+   "escalated": false,
+   "tokens": {
+    "worker": 100
+   },
+   "total_tokens": 100,
+   "seconds": 10.0
+  },
+  {
+   "task": "easy",
+   "attempt": 4,
+   "passed": true,
+   "result": "approved",
+   "laps": 1,
+   "escalated": false,
+   "tokens": {
+    "worker": 100
+   },
+   "total_tokens": 100,
+   "seconds": 10.0
+  },
+  {
+   "task": "easy",
+   "attempt": 3,
+   "passed": true,
+   "result": "approved",
+   "laps": 1,
+   "escalated": false,
+   "tokens": {
+    "worker": 100
+   },
+   "total_tokens": 100,
+   "seconds": 10.0
+  },
+  {
+   "task": "easy",
+   "attempt": 2,
+   "passed": true,
+   "result": "approved",
+   "laps": 1,
+   "escalated": false,
+   "tokens": {
+    "worker": 100
+   },
+   "total_tokens": 100,
+   "seconds": 10.0
+  },
+  {
+   "task": "easy",
+   "attempt": 1,
+   "passed": true,
+   "result": "approved",
+   "laps": 1,
+   "escalated": false,
+   "tokens": {
+    "worker": 100
+   },
+   "total_tokens": 100,
+   "seconds": 10.0
+  }
+ ]
+}

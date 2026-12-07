@@ -43,7 +43,7 @@ os.environ.update(_NO_LOCAL)
 
 from langgraph.types import Command
 
-from agent_loop import checks, cli, graph as graph_mod, nodes as agent_nodes, evals, research, sandbox, workspace
+from agent_loop import checks, cli, graph as graph_mod, nodes as agent_nodes, evals, paired, research, sandbox, workspace
 from agent_loop.tasks import Task, load_task
 
 NL = chr(10)
@@ -1723,6 +1723,104 @@ def test_summarize_format_and_compare_math():
     assert "A = A   B = B" in text and "2/3 -> 3/3" in text and "+33%" in text, text
     assert "0/3 -> 1/3" in text and "t3" in text and "only in B" in text, text
     assert "noise" in text, text
+
+
+def _fixed_report(name):
+    import json
+    return json.loads((_REPO / "testdata" / "reports" / f"{name}.json").read_text(encoding="utf-8"))
+
+
+def test_paired_change_on_fixed_reports():
+    a, b = _fixed_report("paired-a"), _fixed_report("paired-b")
+    matched = paired.pair_up(a, b)  # b lists its attempts in another order: pairing is by (task, attempt)
+    assert len(matched["pairs"]) == 16 and matched["only_a"] == 0 and matched["only_b"] == 0, matched
+    assert ("mixed", 1, True, False) in matched["pairs"] and ("mixed", 5, False, True) in matched["pairs"]
+    rows = {r["task"]: r for r in paired.paired_rows(matched["pairs"])}
+    assert list(rows) == ["easy", "hard", "mixed", "ALL"], list(rows)
+    assert (rows["easy"]["change"], rows["easy"]["low"], rows["easy"]["high"]) == (0.0, 0.0, 0.0), rows["easy"]
+    assert (rows["hard"]["change"], rows["hard"]["low"], rows["hard"]["high"]) == (1.0, 1.0, 1.0), rows["hard"]
+    mixed = rows["mixed"]
+    assert mixed["n"] == 6 and (mixed["only_b_passed"], mixed["only_a_passed"]) == (2, 2), mixed
+    assert mixed["change"] == 0.0 and mixed["low"] < 0 < mixed["high"], mixed
+    total = rows["ALL"]
+    assert total["n"] == 16 and total["rate_a"] == 0.5 and total["rate_b"] == 13 / 16, total
+    assert abs(total["change"] - 5 / 16) < 1e-12 and (total["only_b_passed"], total["only_a_passed"]) == (7, 2), total
+    assert total["low"] <= total["change"] <= total["high"], total
+    text = evals.compare(a, b)
+    assert "Paired change in pass rate, B minus A" in text and "10,000 resamples" in text, text
+    hard_line = next(line for line in text.splitlines() if line.startswith("hard") and "[+100%, +100%]" in line)
+    assert hard_line.rstrip().endswith("no"), hard_line  # an interval that excludes 0
+    assert next(line for line in text.splitlines() if line.startswith("mixed") and "[" in line).rstrip().endswith("yes")
+    assert next(line for line in text.splitlines() if line.startswith("easy") and "[+0%, +0%]" in line).rstrip().endswith("yes")  # [0, 0] still holds 0
+
+
+def test_paired_swap_negates_and_input_order_never_matters():
+    a, b = _fixed_report("paired-a"), _fixed_report("paired-b")
+    forward = paired.paired_rows(paired.pair_up(a, b)["pairs"])
+    backward = paired.paired_rows(paired.pair_up(b, a)["pairs"])
+    for f, r in zip(forward, backward):
+        assert f["task"] == r["task"] and f["n"] == r["n"], (f, r)
+        assert abs(r["change"] + f["change"]) < 1e-12, (f, r)
+        assert abs(r["low"] + f["high"]) < 1e-12 and abs(r["high"] + f["low"]) < 1e-12, (f, r)
+        assert (r["only_a_passed"], r["only_b_passed"]) == (f["only_b_passed"], f["only_a_passed"]), (f, r)
+    shuffled = dict(a, results=list(reversed(a["results"])))
+    assert paired.paired_rows(paired.pair_up(shuffled, b)["pairs"]) == forward
+    assert paired.paired_rows(paired.pair_up(a, b)["pairs"]) == forward, "the same two reports, the same numbers"
+
+
+def test_paired_says_what_it_left_out_and_when_it_cannot_compare():
+    a, partial = _fixed_report("paired-a"), _fixed_report("paired-b-partial")
+    matched = paired.pair_up(a, partial)
+    assert len(matched["pairs"]) == 13 and (matched["only_a"], matched["only_b"]) == (3, 2), matched
+    text = paired.format_paired(a, partial)
+    assert "Note: 3 attempt(s) only in A and 2 only in B are left out." in text, text
+    assert "Note: report B is not finished" in text and "report A is not finished" not in text, text
+    assert "extra" not in text, "a task that only one report has is not in the paired rows"
+    dup = paired.format_paired(_fixed_report("paired-a-duplicate"), _fixed_report("paired-b"))
+    assert dup.startswith("Paired change: not computed, an attempt appears twice") and "A: easy #1" in dup, dup
+    older = {k: v for k, v in partial.items() if k != "finished"}  # an old report has no such key: no claim either way
+    assert "not finished" not in paired.format_paired(a, older)
+    many = dict(a, results=[dict(r) for r in a["results"]] + [dict(a["results"][i]) for i in range(5)])
+    listed = paired.format_paired(many, partial).split("(", 1)[1].split(")", 1)[0]
+    assert listed.count("#") == 3, listed  # five repeated attempts, only the first three are named
+    damaged = dict(a, results=[{"task": "easy"}])  # no attempt, no passed
+    assert "not computed, a report has no results or a result lacks" in paired.format_paired(damaged, a)
+    assert "not computed, a report has no results or a result lacks" in paired.format_paired({"label": "x"}, a)
+    other = dict(a, results=[dict(r, task="other-" + r["task"]) for r in a["results"]])
+    assert "share no (task, attempt) pair" in paired.format_paired(a, other)
+    assert "Paired change: not computed" in evals.compare(a, other), "compare still prints its table"
+
+
+def test_paired_interval_known_cases():
+    assert paired.interval([0] * 8) == (0.0, 0.0, 0.0)
+    assert paired.interval([1] * 10) == (1.0, 1.0, 1.0)
+    assert paired.interval([-1] * 3) == (-1.0, -1.0, -1.0)
+    mean, low, high = paired.interval([1] * 10 + [0] * 10)
+    assert mean == 0.5 and 0 < low < 0.5 < high < 1, (mean, low, high)
+    assert paired.interval([1] * 10 + [0] * 10) == (mean, low, high), "a fixed seed gives a fixed interval"
+    assert paired.interval([1, 0, 0, 1, 0, 1], boot=50, seed=1) != paired.interval([1, 0, 0, 1, 0, 1], boot=50, seed=2)
+    assert paired.interval([1]) == (1.0, 1.0, 1.0)
+    # 3 passes in 60 pairs: a resample holds about Poisson(3) of them, whose 97.5th percentile is 7 and
+    # whose 95th is 6, so this pins the 95% level (2.5% in each tail) and not 90%.
+    mean, low, high = paired.interval([1] * 3 + [0] * 57)
+    assert (mean, low, round(high * 60)) == (0.05, 0.0, 7), (mean, low, high)
+    try:
+        paired.interval([])
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("an empty list has no interval")
+    assert paired._percentile([1, 2, 3, 4], 50) == 2.5 and paired._percentile([1, 2, 3, 4], 0) == 1
+    assert paired._percentile([1, 2, 3, 4], 100) == 4 and paired._percentile([7], 97.5) == 7
+    assert paired._percentile([0, 10], 97.5) == 9.75 and paired._percentile([0, 10], 2.5) == 0.25  # interpolated, not rounded
+    # The defaults are the documented ones, and they are what a call without arguments uses.
+    assert paired.SEED == 0 and paired.BOOTSTRAP == 10_000 and paired.LEVEL == 95.0
+    sample = [1, 0, 0, 1, 0, 1, -1, 0, 1, 0]
+    assert paired.interval(sample) == paired.interval(sample, paired.BOOTSTRAP, paired.SEED)
+    # Pinned numbers for seed 0 and 50 resamples (seed 1 gives a low of -0.0775). If a future Python changes
+    # random.choices' stream, re-pin these from the new output; do not delete them.
+    assert tuple(round(x, 9) for x in paired.interval(sample, boot=50, seed=0)) == (0.3, 0.0, 0.6775)
+    assert tuple(round(x, 9) for x in paired.interval(sample, boot=50, seed=1)) == (0.3, -0.0775, 0.6775)
 
 
 class PromptLLM:
