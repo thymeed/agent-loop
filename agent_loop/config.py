@@ -50,7 +50,7 @@ MODEL_OPTION_RULES = {
 
 # Prompt changes that only an experiment patch switches on (`prompt_variants`). The default is none,
 # so the prompts are unchanged; an unknown name is an error, so a typo cannot measure the control.
-PROMPT_VARIANTS = ("real_path_example", "no_plan")
+PROMPT_VARIANTS = ("real_path_example", "no_plan", "reflect")
 
 
 def override_path(env=None) -> Path | None:

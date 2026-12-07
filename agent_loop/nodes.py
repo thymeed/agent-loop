@@ -160,19 +160,61 @@ def _worker_prompt(s: State) -> str:
     )
 
 
+REFLECT_WORK_CHARS = 6000    # how much of the last attempt the reflection prompt shows
+REFLECT_OUTPUT_CHARS = 3000  # how much of the check output (its end, where pytest's summary is)
+REFLECT_MAX_CHARS = 1500     # how much of the reflection the next prompt keeps
+
+
+def reflection(s: State) -> tuple[str, dict]:
+    """The `reflect` variant (off by default): after a red lap, the worker's model writes a few lines on what
+    the last attempt got wrong, and the next prompt shows them. Returns (note, token counts); ("", {}) when
+    the variant is off, on the first lap, or when the last lap was green. The note is only ever text in a
+    prompt: nothing parses it, and its length is capped."""
+    if "reflect" not in CONFIG["prompt_variants"] or not s.get("work") or s.get("tests_passed"):
+        return "", {}
+    output = s.get("test_output") or "none"
+    if len(output) > REFLECT_OUTPUT_CHARS:
+        output = "... (cut)\n" + output[-REFLECT_OUTPUT_CHARS:]
+    msg = (
+        f"Task: {s['task']}\n\n"
+        f"Your last attempt:\n{s['work'][:REFLECT_WORK_CHARS]}\n\n"
+        f"What the checks reported:\n{output}\n\n"
+        f"The reviewer said:\n{s.get('review', 'none')}\n\n"
+        "The last attempt failed. In at most 6 short lines, say which cases or rules it got wrong, why, and "
+        "exactly what to change next time. Do not write code."
+    )
+    resp = trace.llm_call("reflect", MODELS["worker"], msg, model_of="worker")
+    return answer_text(resp).strip()[:REFLECT_MAX_CHARS], {"reflect": usage(resp)}
+
+
+def _reflect_update(note: str) -> dict:
+    """The state's `reflection` while the variant is on (empty when this lap had none, so an old note never lingers)."""
+    return {"reflection": note} if "reflect" in CONFIG["prompt_variants"] else {}
+
+
+def _with_reflection(prompt: str, note: str) -> str:
+    if not note:
+        return prompt
+    return (prompt + "\n\nYour own notes on why the last attempt failed (written after it ran):\n" + note
+            + "\nUse them for the next attempt.")
+
+
 def worker(s: State):
-    resp = trace.llm_call("worker", MODELS["worker"], _worker_prompt(s))
-    return {"work": answer_text(resp), "tokens": {"worker": usage(resp)}}
+    note, spent = reflection(s)
+    resp = trace.llm_call("worker", MODELS["worker"], _with_reflection(_worker_prompt(s), note))
+    return {"work": answer_text(resp), "tokens": {"worker": usage(resp), **spent}, **_reflect_update(note)}
 
 
 def escalate(s: State):
     """One attempt by the stronger model at the cap; its tokens are reported separately."""
+    note, spent = reflection(s)  # before the server start: that unloads the Ollama model the note needs
     spec = CONFIG["models"].get("escalation", "ollama:")
     if spec.partition(":")[0] != "ollama":
         SERVER.ensure_up(spec, CONFIG["escalation_server"])  # first, so a failed start leaves Ollama alone
         unload_ollama_models()  # a server on this GPU needs the VRAM the idle Ollama models hold
-    resp = trace.llm_call("escalation", MODELS["escalation"], _worker_prompt(s))
-    return {"work": answer_text(resp), "escalated": True, "tokens": {"escalate": usage(resp)}}
+    resp = trace.llm_call("escalation", MODELS["escalation"], _with_reflection(_worker_prompt(s), note))
+    return {"work": answer_text(resp), "escalated": True, "tokens": {"escalate": usage(resp), **spent},
+            **_reflect_update(note)}
 
 
 def check(s: State):

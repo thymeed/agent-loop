@@ -3391,8 +3391,8 @@ def test_prompt_variants_are_whitelisted_and_checked():
     tmp = pathlib.Path(tempfile.mkdtemp())
     base = "models:" + NL + "  worker: ollama:qwen2.5-coder:7b" + NL
     assert config.load_config(_cfg(tmp, "pv0.yaml", base), env={})["prompt_variants"] == [], "the default is none"
-    ok = config.load_config(_cfg(tmp, "pv1.yaml", base + "prompt_variants: [real_path_example, no_plan]" + NL), env={})
-    assert ok["prompt_variants"] == ["real_path_example", "no_plan"], ok["prompt_variants"]
+    ok = config.load_config(_cfg(tmp, "pv1.yaml", base + "prompt_variants: [real_path_example, no_plan, reflect]" + NL), env={})
+    assert ok["prompt_variants"] == ["real_path_example", "no_plan", "reflect"], ok["prompt_variants"]
     replaced = config.load_config(_cfg(tmp, "pv2.yaml", base + "prompt_variants: [no_plan]" + NL),
                                   env={"AGENT_LOOP_CONFIG": str(_cfg(tmp, "pv3.yaml", "prompt_variants: [real_path_example]" + NL))})
     assert replaced["prompt_variants"] == ["real_path_example"], "a patch's list replaces the file's list"
@@ -3403,7 +3403,7 @@ def test_prompt_variants_are_whitelisted_and_checked():
         try:
             config.load_config(_cfg(tmp, "pv-bad.yaml", base + bad + NL), env={})
         except ValueError as exc:
-            assert "real_path_example" in str(exc) and "no_plan" in str(exc), exc
+            assert "real_path_example" in str(exc) and "no_plan" in str(exc) and "reflect" in str(exc), exc
         else:
             raise AssertionError(f"accepted {bad}")
 
@@ -3480,17 +3480,19 @@ def test_the_shipped_experiment_files_change_only_what_they_say():
     old = _ollama_escalation_base(base)  # every patch except bigger-escalation is measured against this
     results = {p.stem: config.load_config(config.CONFIG_PATH, env={**_NO_LOCAL, "AGENT_LOOP_CONFIG": str(p)})
                for p in sorted(experiments.glob("*.yaml"))}
-    assert sorted(results) == ["control", "csvrow-bigger-escalation", "csvrow-bigger-worker", "csvrow-noplan",
-                               "csvrow-path", "csvrow-qwen3-worker", "think-capped", "think-default",
+    assert sorted(results) == ["caps", "control", "csvrow-bigger-escalation", "csvrow-bigger-worker", "csvrow-noplan",
+                               "csvrow-path", "csvrow-qwen3-worker", "reflect", "think-capped", "think-default",
                                "think-off"], sorted(results)
     # the default: the 35B on a local openai: server, which takes no model options
     assert base["models"]["escalation"].startswith("openai:") and "@http://127.0.0.1:" in base["models"]["escalation"], base["models"]
     assert base["model_options"] == {}, base["model_options"]
     assert base["prompt_variants"] == [], "the default has no prompt variant"
     for name, cfg in results.items():
-        if name not in ("csvrow-path", "csvrow-noplan"):  # pinned exactly by the csvrow test above
+        if name not in ("csvrow-path", "csvrow-noplan", "reflect"):  # pinned exactly by the csvrow test above, and below
             assert cfg["prompt_variants"] == [], f"{name} must not switch on a prompt variant"
-        if name not in ("csvrow-qwen3-worker", "csvrow-bigger-worker", "csvrow-bigger-escalation"):
+        if name in ("caps", "reflect"):
+            assert cfg["models"] == base["models"], f"{name} must not change models (it keeps the default escalation)"
+        elif name not in ("csvrow-qwen3-worker", "csvrow-bigger-worker", "csvrow-bigger-escalation"):
             assert cfg["models"] == old["models"], f"{name} must not change models (it keeps the Ollama escalation)"
         assert {k: v for k, v in cfg.items() if k not in ("model_options", "models", "prompt_variants", "override")} == \
             {k: v for k, v in base.items() if k not in ("model_options", "models", "prompt_variants", "override")}, \
@@ -3501,7 +3503,11 @@ def test_the_shipped_experiment_files_change_only_what_they_say():
     assert results["think-default"]["model_options"]["escalation"] == {"reasoning": None}, "re-creates the old control"
     assert results["think-capped"]["model_options"]["escalation"] == {"reasoning": True, "num_predict": 4096}
     assert all(set(cfg["model_options"]) <= {"escalation"} for name, cfg in results.items()
-               if not name.startswith("csvrow-")), "only the escalation role is touched"
+               if not name.startswith("csvrow-") and name not in ("caps", "reflect")), "only the escalation role is touched"
+    caps = {"lead": {"num_predict": 1024}, "worker": {"num_predict": 4096}, "reviewer": {"num_predict": 1024}}
+    assert results["caps"]["model_options"] == caps and results["caps"]["prompt_variants"] == [], results["caps"]
+    assert results["reflect"]["model_options"] == caps, "the two arms have the same output caps"
+    assert results["reflect"]["prompt_variants"] == ["reflect"], "and differ only by the variant"
     assert set(results["csvrow-qwen3-worker"]["model_options"]) == {"escalation", "worker"}
     big = results["csvrow-bigger-worker"]
     assert {r: m for r, m in big["models"].items() if r != "worker"} == {r: m for r, m in old["models"].items() if r != "worker"}, \
@@ -3737,6 +3743,143 @@ def test_no_plan_makes_no_lead_call_and_the_worker_is_told_none():
         values = cli.run("is_palindrome", tests=checks.TESTS, thread="no-plan")
     assert lead.calls == 0 and values["plan"] == "none" and values["approved"] is True, values
     assert values["tokens"]["lead"]["calls"] == 0, values["tokens"]
+
+
+def _reflect_models(*, esc_reply=None):
+    """A worker that answers wrongly until its prompt carries the reflection note; the same fake also writes
+    the note (the reflection is asked of the worker's model). Returns (worker, escalation or None)."""
+    def worker_fn(msg):
+        if "The last attempt failed." in msg:
+            return "NOTE: handle the empty string"
+        return GOOD if "NOTE: handle the empty string" in msg else BROKEN
+
+    worker = PromptLLM(worker_fn)
+    agent_nodes.MODELS["lead"] = FakeLLM("1. Do it")
+    agent_nodes.MODELS["worker"] = worker
+    agent_nodes.MODELS["reviewer"] = FakeLLM("APPROVED: fine")
+    agent_nodes.MODELS.pop("escalation", None)
+    if esc_reply is not None:
+        agent_nodes.MODELS["escalation"] = SeqLLM([esc_reply])
+    return worker, agent_nodes.MODELS.get("escalation")
+
+
+def test_reflect_is_off_by_default_and_the_worker_never_sees_a_note():
+    assert agent_nodes.CONFIG["prompt_variants"] == [], "the shipped default has no prompt variant"
+    worker, _ = _reflect_models()
+    prompts = []
+    original = worker.fn
+    worker.fn = lambda msg: prompts.append(msg) or original(msg)
+    values = cli.run("is_palindrome", tests=checks.TESTS, thread="reflect-off", resume_with="stop")
+    assert worker.calls == agent_nodes.MAX_REJECTIONS, worker.calls  # one call per lap and nothing else
+    assert "reflect" not in values["tokens"] and "reflection" not in values, values
+    assert not any("notes on why the last attempt failed" in p or "The last attempt failed." in p for p in prompts)
+    assert agent_nodes.reflection({"task": "t", "work": BROKEN, "tests_passed": False}) == ("", {})
+    assert worker.calls == agent_nodes.MAX_REJECTIONS, "the helper makes no call when the variant is off"
+
+
+def test_reflect_asks_the_worker_model_after_a_red_lap_and_shows_the_note_in_the_next_prompt():
+    worker, _ = _reflect_models()
+    prompts = []
+    original = worker.fn
+    worker.fn = lambda msg: prompts.append(msg) or original(msg)
+    with _variants("reflect"):
+        values = cli.run("is_palindrome", tests=checks.TESTS, thread="reflect-on")
+    assert values["approved"] is True and values["tests_passed"] is True, values
+    assert len(prompts) == 3, [p[:40] for p in prompts]  # lap 1, the reflection, lap 2
+    first, ask, second = prompts
+    assert "notes on why the last attempt failed" not in first, "no note on the first lap"
+    assert "The last attempt failed." in ask and "Task: is_palindrome" in ask, ask
+    assert "return True" in ask, "it shows the last attempt"
+    assert ask.endswith("In at most 6 short lines, say which cases or rules it got wrong, why, and exactly what to change next time. Do not write code."), ask[-200:]
+    assert "AssertionError" in ask or "FAILED" in ask or "failed" in ask.lower(), "and what the checks reported"
+    assert "APPROVED" in ask or "REJECTED" in ask or "Overridden" in ask, "and the reviewer's reply"
+    assert second.endswith("NOTE: handle the empty string" + NL + "Use them for the next attempt."), second[-200:]
+    assert values["reflection"] == "NOTE: handle the empty string", values
+    tokens = values["tokens"]
+    assert tokens["reflect"]["calls"] == 1 and tokens["worker"]["calls"] == 2, tokens  # a reflection is not a lap
+    assert tokens["reflect"]["total"] == 15, tokens
+
+
+def test_reflect_makes_no_call_on_a_first_lap_or_after_a_green_lap():
+    worker, _ = _reflect_models()
+    with _variants("reflect"):
+        assert agent_nodes.reflection({"task": "t"}) == ("", {})
+        assert agent_nodes.reflection({"task": "t", "work": ""}) == ("", {})
+        assert agent_nodes.reflection({"task": "t", "work": GOOD, "tests_passed": True}) == ("", {})
+        assert worker.calls == 0, worker.calls
+        note, spent = agent_nodes.reflection({"task": "t", "work": BROKEN, "tests_passed": False})
+        assert note == "NOTE: handle the empty string" and spent["reflect"]["calls"] == 1 and worker.calls == 1
+
+
+def test_reflect_note_is_capped_stripped_of_thinking_and_the_prompt_inputs_are_cut():
+    seen = []
+
+    def fn(msg):
+        seen.append(msg)
+        return "<think>secret reasoning</think>" + "n" * 5000
+
+    agent_nodes.MODELS["worker"] = PromptLLM(fn)
+    state = {"task": "t", "work": "A" * 7000, "tests_passed": False, "review": "REJECTED: no",
+             "test_output": "head" * 2000 + "THE-END"}
+    with _variants("reflect"):
+        note, _ = agent_nodes.reflection(state)
+    assert note == "n" * agent_nodes.REFLECT_MAX_CHARS and "secret" not in note, len(note)
+    prompt = seen[0]
+    assert "A" * agent_nodes.REFLECT_WORK_CHARS in prompt and "A" * (agent_nodes.REFLECT_WORK_CHARS + 1) not in prompt
+    assert prompt.count("head") <= agent_nodes.REFLECT_OUTPUT_CHARS // 4 + 1 and "THE-END" in prompt, "the end of the output stays"
+    assert "(cut)" in prompt and "REJECTED: no" in prompt
+    # the cut starts one character past the limit, and a missing output reads "none"
+    for size, cut in ((agent_nodes.REFLECT_OUTPUT_CHARS, False), (agent_nodes.REFLECT_OUTPUT_CHARS + 1, True)):
+        seen.clear()
+        with _variants("reflect"):
+            agent_nodes.reflection({**state, "test_output": "o" * size})
+        assert ("(cut)" in seen[0]) is cut, size
+    for missing in ({}, {"test_output": ""}):
+        seen.clear()
+        with _variants("reflect"):
+            agent_nodes.reflection({"task": "t", "work": "w", "tests_passed": False, **missing})
+        assert "What the checks reported:" + NL + "none" + NL in seen[0], seen[0]
+    # the note is trimmed first and then cut, so leading blank space never eats into the limit
+    agent_nodes.MODELS["worker"] = PromptLLM(lambda msg: "  " + NL + "n" * 5000)
+    with _variants("reflect"):
+        note, _ = agent_nodes.reflection(state)
+    assert note == "n" * agent_nodes.REFLECT_MAX_CHARS, len(note)
+    # while the variant is on the state always carries the lap's note, even an empty one
+    agent_nodes.MODELS["worker"] = PromptLLM(lambda msg: GOOD)
+    with _variants("reflect"):
+        assert agent_nodes.worker({"task": "t", "plan": "p"})["reflection"] == ""
+    with _variants():
+        assert "reflection" not in agent_nodes.worker({"task": "t", "plan": "p"})
+
+
+def test_reflect_also_reaches_the_escalation_model_and_comes_before_the_server_start():
+    worker, esc = _reflect_models(esc_reply=GOOD)
+    events, notes = [], iter(["lap 2 note", "lap 3 note", "NOTE for the escalation"])
+    # the worker ignores notes, so only the escalation can pass
+    worker.fn = lambda msg: events.append("reflect" if "The last attempt failed." in msg else "worker") or (
+        next(notes) if "The last attempt failed." in msg else BROKEN)
+    with _variants("reflect"), \
+            mock.patch.dict(agent_nodes.CONFIG["models"], {"escalation": "openai:big@http://127.0.0.1:8080/v1"}), \
+            mock.patch.dict(agent_nodes.CONFIG, {"escalation_server": None}), \
+            mock.patch.object(agent_nodes, "unload_ollama_models", lambda: events.append("unload") or []):
+        values = cli.run("is_palindrome", tests=checks.TESTS, thread="reflect-esc")
+    assert values["approved"] is True and values["escalated"] is True, values
+    assert events == ["worker", "reflect", "worker", "reflect", "worker", "reflect", "unload"], events
+    assert esc.prompts[0].endswith("NOTE for the escalation" + NL + "Use them for the next attempt."), esc.prompts[0][-120:]
+    assert values["reflection"] == "NOTE for the escalation", "the state shows the note written for the escalation"
+    assert values["tokens"]["reflect"]["calls"] == 3 and values["tokens"]["escalate"]["calls"] == 1, values["tokens"]
+    assert values["tokens"]["worker"]["calls"] == agent_nodes.MAX_REJECTIONS, "laps are still counted from worker and escalate"
+
+
+def test_reflect_is_traced_under_its_own_name_with_the_workers_model():
+    _reflect_models()
+    runs_dir = _SCRATCH / "reflect-runs"
+    with _variants("reflect"):
+        cli.run("is_palindrome", tests=checks.TESTS, thread="reflect-trace", runs_dir=runs_dir)
+    events = _events(runs_dir, "reflect-trace")
+    asked = [e for e in events if e["event"] == "llm_start" and e["role"] == "reflect"]
+    assert len(asked) == 1 and asked[0]["model"] == agent_nodes.CONFIG["models"]["worker"], asked
+    assert [e["role"] for e in events if e["event"] == "llm_end"].count("reflect") == 1
 
 
 def test_tests_keep_their_scratch_files_inside_the_project():

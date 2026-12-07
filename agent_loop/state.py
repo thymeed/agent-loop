@@ -15,6 +15,7 @@ class State(TypedDict):
     task: str                  # always there
     plan: str
     review: NotRequired[str]   # only the truly optional ones
+    reflection: NotRequired[str]   # the `reflect` variant: the worker's note on why its last attempt failed
     work: str
     code: str
     tests_passed: bool

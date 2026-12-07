@@ -1,0 +1,7 @@
+# Output caps on every Ollama role, for runs that must not be held up by a runaway generation (a stuck repeat, an
+# endless plan). The escalation role is an openai: model, which takes no model options. The control arm of the
+# reflect experiment: experiments/reflect-design.md.
+model_options:
+  lead: {num_predict: 1024}
+  worker: {num_predict: 4096}
+  reviewer: {num_predict: 1024}

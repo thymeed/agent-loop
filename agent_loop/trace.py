@@ -57,12 +57,14 @@ def _transient(exc: Exception) -> bool:
     return status in (500, 502, 503, 504) or (status == -1 and "repeat limit" in str(exc).lower())
 
 
-def llm_call(role: str, model, prompt: str):
+def llm_call(role: str, model, prompt: str, model_of: str | None = None):
     """model.invoke(prompt), recorded as llm_start / llm_end (or llm_error).
 
+    `model_of` names the config role whose model answers when the trace role is a different name
+    (the reflection step is traced as "reflect" and answered by the worker's model).
     A transient server error is retried exactly once, after a short wait, and the retry is
     recorded as llm_retry. Any other error, or a second failure, propagates."""
-    emit("llm_start", role=role, model=CONFIG["models"].get(role, "?"), prompt=clean(prompt))
+    emit("llm_start", role=role, model=CONFIG["models"].get(model_of or role, "?"), prompt=clean(prompt))
     started = time.monotonic()
     for attempt in (1, 2):
         try:
