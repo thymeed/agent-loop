@@ -35,6 +35,12 @@ _SCRATCH.mkdir(parents=True, exist_ok=True)
 tempfile.tempdir = str(_SCRATCH)
 atexit.register(lambda: _SCRATCH.exists() and _force_remove(_SCRATCH))
 
+# No test may read the developer's config.local.yaml: its escalation_server would start a real model server
+# when a test reaches the escalation. Set before agent_loop is imported, so every way of running the suite
+# (pytest, run_tests.py, CI, `python _smoke_test.py`) and every subprocess a test starts inherits it.
+_NO_LOCAL = {"AGENT_LOOP_NO_LOCAL_CONFIG": "1"}  # an explicit env bypasses os.environ, so a test that loads the shipped config with one adds this too
+os.environ.update(_NO_LOCAL)
+
 from langgraph.types import Command
 
 from agent_loop import checks, cli, graph as graph_mod, nodes as agent_nodes, evals, research, sandbox, workspace
@@ -834,6 +840,49 @@ def test_config_local_yaml_is_layered_between_config_yaml_and_the_experiment_pat
         report = evals.new_report("x", 1, None)
     assert report["config"]["local_config"] is True, report["config"]
     assert "secret-path" not in str(report) and "config.local" not in str(report), report
+
+
+def test_no_local_config_flag_ignores_a_local_file_with_a_start_command():
+    from agent_loop import config
+    folder = _SCRATCH / "no-local-config"  # a temp folder: the repo's own config.local.yaml is never touched
+    folder.mkdir()
+    base, local = folder / "config.yaml", folder / "config.local.yaml"
+    base.write_text("max_rejections: 3" + NL, encoding="utf-8")
+    local.write_text("max_rejections: 5" + NL + "escalation_server: {start: ['would-start-a-server.bat']}" + NL,
+                     encoding="utf-8")
+    flag = config.NO_LOCAL_CONFIG_ENV
+
+    off = config.load_config(base, env={flag: "1"})
+    assert off["local_config"] is False and off["escalation_server"] is None, off
+    assert off["max_rejections"] == 3, off                       # nothing from the local file got in
+
+    for value in ("", "0", "true", "yes"):                       # only "1" turns it off, as with AGENT_LOOP_ALLOW_LOCAL
+        on = config.load_config(base, env={flag: value})
+        assert on["local_config"] is True and on["escalation_server"]["start"] == ["would-start-a-server.bat"], (value, on)
+    assert config.load_config(base, env={})["local_config"] is True  # the file is read when the flag is absent
+
+    with mock.patch.dict(os.environ, {flag: "1"}):               # env=None reads the process environment
+        assert config.load_config(base)["escalation_server"] is None
+
+
+def test_the_suite_runs_without_the_machine_local_config():
+    from agent_loop import config
+    assert os.environ.get(config.NO_LOCAL_CONFIG_ENV) == "1"
+    # CONFIG is built when agent_loop is imported. With a config.local.yaml next to config.yaml (the
+    # developer's PC) this fails unless the flag was set first.
+    assert config.CONFIG["local_config"] is False and config.CONFIG["escalation_server"] is None, config.CONFIG["local_config"]
+
+
+def test_every_load_of_the_shipped_config_in_the_suite_skips_the_local_file():
+    # An explicit env dict bypasses the process environment, so each such call must carry the flag itself.
+    # Read from the source, so it also fails in CI, where there is no config.local.yaml to expose a miss.
+    needle = "load_config(" + "config.CONFIG_PATH"
+    lines = pathlib.Path(__file__).read_text(encoding="utf-8").splitlines()
+    calls = [(n, line) for n, line in enumerate(lines, 1) if needle in line and not line.lstrip().startswith("#")
+             and "needle" not in line]
+    assert len(calls) >= 5, calls  # the scan itself found the known calls
+    missing = [n for n, line in calls if "_NO_LOCAL" not in line]
+    assert not missing, f"load_config of the shipped config without the no-local flag on lines {missing}"
 
 
 def test_escalation_starts_the_server_first_then_unloads_ollama_then_calls():
@@ -3363,7 +3412,7 @@ def test_csvrow_experiment_patches_load_with_their_values():
     import pathlib
     from agent_loop import config
     experiments = pathlib.Path(__file__).resolve().parent / "experiments"
-    base = _ollama_escalation_base(config.load_config(config.CONFIG_PATH, env={}))  # what these patches meant
+    base = _ollama_escalation_base(config.load_config(config.CONFIG_PATH, env=_NO_LOCAL))  # what these patches meant
     want = {
         "csvrow-path": {"prompt_variants": ["real_path_example"]},
         "csvrow-noplan": {"prompt_variants": ["no_plan"]},
@@ -3371,7 +3420,7 @@ def test_csvrow_experiment_patches_load_with_their_values():
                                 "model_options": {"worker": {"reasoning": False}}},
     }
     for name, changes in want.items():
-        cfg = config.load_config(config.CONFIG_PATH, env={"AGENT_LOOP_CONFIG": str(experiments / f"{name}.yaml")})
+        cfg = config.load_config(config.CONFIG_PATH, env={**_NO_LOCAL, "AGENT_LOOP_CONFIG": str(experiments / f"{name}.yaml")})
         assert cfg["override"] == f"{name}.yaml", name
         assert cfg["prompt_variants"] == changes.get("prompt_variants", []), name
         assert cfg["models"] == {**base["models"], **changes.get("models", {})}, name
@@ -3427,9 +3476,9 @@ def test_the_shipped_experiment_files_change_only_what_they_say():
     import pathlib
     from agent_loop import config
     experiments = pathlib.Path(__file__).resolve().parent / "experiments"
-    base = config.load_config(config.CONFIG_PATH, env={})
+    base = config.load_config(config.CONFIG_PATH, env=_NO_LOCAL)
     old = _ollama_escalation_base(base)  # every patch except bigger-escalation is measured against this
-    results = {p.stem: config.load_config(config.CONFIG_PATH, env={"AGENT_LOOP_CONFIG": str(p)})
+    results = {p.stem: config.load_config(config.CONFIG_PATH, env={**_NO_LOCAL, "AGENT_LOOP_CONFIG": str(p)})
                for p in sorted(experiments.glob("*.yaml"))}
     assert sorted(results) == ["control", "csvrow-bigger-escalation", "csvrow-bigger-worker", "csvrow-noplan",
                                "csvrow-path", "csvrow-qwen3-worker", "think-capped", "think-default",
@@ -3840,7 +3889,7 @@ def test_docker_timeout_kills_container():
 
 def test_configured_time_limits_reach_subprocess_and_a_timeout_is_a_failed_result():
     from agent_loop import config
-    for cfg in (config.DEFAULTS, config.load_config(config.CONFIG_PATH, env={})):  # the shipped limits
+    for cfg in (config.DEFAULTS, config.load_config(config.CONFIG_PATH, env=_NO_LOCAL)):  # the shipped limits
         assert (cfg["test_timeout"], cfg["project_test_timeout"]) == (15, 120), cfg
     limits = []
 
