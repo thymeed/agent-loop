@@ -1,0 +1,11 @@
+type: project
+task: >-
+  Implement shlexlite.split(line): split a command line into a list of arguments. Arguments are
+  separated by runs of spaces and tabs. Inside single quotes everything is literal until the next
+  single quote. Inside double quotes everything is literal except that a backslash followed by a
+  double quote or a backslash gives that one character (any other backslash stays as it is). Outside
+  quotes a backslash makes the next character literal, including a space. A quoted piece and the text
+  next to it with no space between are one argument (a"b c"d gives the single argument ab cd), and an
+  empty quoted string is an argument ('' gives ['']). A blank line gives []. An unterminated quote or
+  a trailing lone backslash raises ValueError. Do not use the shlex module. Do not change the tests.
+project: projects/shlexlite

@@ -1667,6 +1667,35 @@ def _pytest_in(project_copy):
                           errors="replace")
 
 
+HARD_REFERENCE_SOLUTIONS = {
+    'shlexlite': ('shlexlite/split.py', '"""Split a command line into arguments."""\n\n\ndef split(line):\n    args, cur, started = [], [], False\n    i, n = 0, len(line)\n    while i < n:\n        c = line[i]\n        if c in " \\t":\n            if started:\n                args.append("".join(cur))\n                cur, started = [], False\n            i += 1\n        elif c == "\\\\":\n            if i + 1 >= n:\n                raise ValueError("trailing backslash")\n            cur.append(line[i + 1])\n            started = True\n            i += 2\n        elif c == "\'":\n            j = line.find("\'", i + 1)\n            if j < 0:\n                raise ValueError("unterminated single quote")\n            cur.append(line[i + 1:j])\n            started = True\n            i = j + 1\n        elif c == \'"\':\n            i += 1\n            while True:\n                if i >= n:\n                    raise ValueError("unterminated double quote")\n                d = line[i]\n                if d == \'"\':\n                    i += 1\n                    break\n                if d == "\\\\" and i + 1 < n and line[i + 1] in \'"\\\\\':\n                    cur.append(line[i + 1])\n                    i += 2\n                else:\n                    cur.append(d)\n                    i += 1\n            started = True\n        else:\n            cur.append(c)\n            started = True\n            i += 1\n    if started:\n        args.append("".join(cur))\n    return args\n'),
+    'semver': ('semverlite/compare.py', '"""Compare semantic versions."""\nimport re\n\n_ID = r"(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"\n_VERSION = re.compile(\n    r"(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)"\n    rf"(?:-({_ID}(?:\\.{_ID})*))?"\n    r"(?:\\+([0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*))?\\Z")\n\n\ndef _parse(text):\n    m = _VERSION.match(text) if isinstance(text, str) else None\n    if not m:\n        raise ValueError(f"not a version: {text!r}")\n    core = tuple(int(m.group(i)) for i in (1, 2, 3))\n    pre = m.group(4).split(".") if m.group(4) else None\n    return core, pre\n\n\ndef _identifier_order(x, y):\n    xn, yn = x.isdigit(), y.isdigit()\n    if xn and yn:\n        return (int(x) > int(y)) - (int(x) < int(y))\n    if xn != yn:\n        return -1 if xn else 1\n    return (x > y) - (x < y)\n\n\ndef compare(a, b):\n    (ca, pa), (cb, pb) = _parse(a), _parse(b)\n    if ca != cb:\n        return -1 if ca < cb else 1\n    if pa is None and pb is None:\n        return 0\n    if pa is None:\n        return 1\n    if pb is None:\n        return -1\n    for x, y in zip(pa, pb):\n        order = _identifier_order(x, y)\n        if order:\n            return order\n    return (len(pa) > len(pb)) - (len(pa) < len(pb))\n\n\ndef newest(versions):\n    if not versions:\n        raise ValueError("no versions")\n    best = versions[0]\n    _parse(best)\n    for v in versions[1:]:\n        if compare(v, best) > 0:\n            best = v\n    return best\n'),
+    'ini': ('inilite/parse.py', '"""Parse a small INI dialect."""\n\n\ndef _strip_comment(raw):\n    for i, c in enumerate(raw):\n        if c in ";#" and i > 0 and raw[i - 1].isspace():\n            return raw[:i]\n    return raw\n\n\ndef _quoted(raw, number):\n    out, i = [], 1\n    while i < len(raw):\n        c = raw[i]\n        if c == "\\\\" and i + 1 < len(raw) and raw[i + 1] in \'"\\\\\':\n            out.append(raw[i + 1])\n            i += 2\n        elif c == \'"\':\n            rest = raw[i + 1:]\n            if rest.strip() and not (rest[0].isspace() and rest.strip()[0] in ";#"):\n                raise ValueError(f"line {number}: text after the closing quote")\n            return "".join(out)\n        else:\n            out.append(c)\n            i += 1\n    raise ValueError(f"line {number}: unterminated quote")\n\n\ndef _value(raw, number):\n    raw = raw.strip()\n    if raw.startswith(\'"\'):\n        return _quoted(raw, number)\n    return _strip_comment(raw).strip()\n\n\ndef parse(text):\n    result, section, open_key = {}, "", None\n    for number, line in enumerate(text.splitlines(), 1):\n        stripped = line.strip()\n        if not stripped:\n            open_key = None\n            continue\n        if stripped[0] in ";#":\n            continue\n        if line[0] in " \\t" and open_key is not None:\n            more = _strip_comment(stripped).strip()\n            if more:\n                result[section][open_key] = (result[section][open_key] + " " + more).strip()\n            continue\n        open_key = None\n        if stripped.startswith("["):\n            if not stripped.endswith("]") or not stripped[1:-1].strip():\n                raise ValueError(f"line {number}: bad section header")\n            section = stripped[1:-1].strip()\n            result.setdefault(section, {})\n            continue\n        key, eq, raw = stripped.partition("=")\n        key = key.strip()\n        if not eq or not key:\n            raise ValueError(f"line {number}: expected key = value")\n        result.setdefault(section, {})[key] = _value(raw, number)\n        open_key = key\n    return result\n'),
+}
+
+
+def test_hard_eval_tasks_are_satisfiable_but_not_already_solved():
+    """Each evals-hard project fails as shipped and passes with its reference solution, and no
+    reference solution is shipped inside evals-hard/."""
+    import pathlib, shutil, tempfile
+    repo = pathlib.Path(__file__).resolve().parent
+    names = sorted(p.stem for p in (repo / "evals-hard").glob("*.yaml"))
+    assert names == ["ini", "semver", "shlexlite"], names
+    assert sorted(HARD_REFERENCE_SOLUTIONS) == names, sorted(HARD_REFERENCE_SOLUTIONS)
+    assert not [p for p in (repo / "evals-hard").rglob("ref*.py")], "a reference solution is inside evals-hard/"
+
+    for name, (rel, solution) in HARD_REFERENCE_SOLUTIONS.items():
+        spec = load_task(str(repo / "evals-hard" / f"{name}.yaml"))
+        assert spec.kind == "project" and pathlib.Path(spec.project).is_dir(), spec
+        copy = pathlib.Path(tempfile.mkdtemp()) / name
+        shutil.copytree(spec.project, copy)
+        shipped = _pytest_in(copy)
+        assert shipped.returncode != 0, f"{name}: already passes as shipped\n{shipped.stdout}"
+        (copy / rel).write_bytes(solution.encode("utf-8"))
+        fixed = _pytest_in(copy)
+        assert fixed.returncode == 0, f"{name}: reference solution fails\n{fixed.stdout}"
+
+
 def test_shipped_eval_tasks_are_satisfiable_but_not_already_solved():
     """Each eval project fails as shipped and passes with a reference solution, so a
     failing attempt means the model failed and not that the task is broken."""
@@ -3324,7 +3353,36 @@ def test_eval_fixtures_match_their_pin():
     assert fixtures.pinned() is not None, "evals/FIXTURES.sha256 is missing"
     assert fixtures.digest() == fixtures.pinned(), (
         "an eval fixture changed, so earlier eval reports are no longer comparable; if that is intended run "
-        "python -m agent_loop.fixtures --update")
+        "python -m agent_loop.fixtures evals --update")
+
+
+def test_hard_eval_fixtures_match_their_pin():
+    from agent_loop import fixtures
+    assert fixtures.pinned(fixtures.HARD) is not None, "evals-hard/FIXTURES.sha256 is missing"
+    assert fixtures.digest(fixtures.HARD) == fixtures.pinned(fixtures.HARD), (
+        "an evals-hard fixture changed, so reports on that set are no longer comparable; if that is intended run "
+        "python -m agent_loop.fixtures evals-hard --update")
+
+
+def test_fixtures_cli_fails_on_a_missing_folder_and_update_refuses_it():
+    from agent_loop import fixtures
+    gone = _SCRATCH / "no-such-fixture-folder"
+    assert not gone.exists()
+    with mock.patch.dict(fixtures.ROOTS, {"evals-hard": gone}), contextlib.redirect_stdout(__import__("io").StringIO()):
+        assert fixtures.main([]) == 1, "a missing folder must fail the no-argument check, not be skipped"
+        assert fixtures.main(["evals-hard"]) == 1
+        assert fixtures.main(["evals-hard", "--update"]) == 2, "--update must refuse a missing folder"
+    assert not gone.exists(), "--update must not create the folder"
+    pin_only = _SCRATCH / "pin-only-fixture-folder"
+    (pin_only / "__pycache__").mkdir(parents=True)
+    (pin_only / "FIXTURES.sha256").write_text("x", encoding="utf-8")
+    (pin_only / "__pycache__" / "a.pyc").write_bytes(b"0")
+    with mock.patch.dict(fixtures.ROOTS, {"evals-hard": pin_only}), contextlib.redirect_stdout(__import__("io").StringIO()):
+        assert fixtures.main(["evals-hard"]) == 1, "a folder with only a pin and bytecode has no fixtures"
+        assert fixtures.main(["evals", "evals-hard", "--update"]) == 2, "no pin may be written when one folder is empty"
+    assert (pin_only / "FIXTURES.sha256").read_text(encoding="utf-8") == "x"
+    assert fixtures.pinned() == fixtures.digest(), "the real evals/ pin was not rewritten"
+    assert fixtures.main([]) == 0, "the real folders still pass"
 
 
 def test_fixture_digest_notices_real_edits_but_not_line_endings_or_caches():

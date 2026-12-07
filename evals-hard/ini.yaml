@@ -1,0 +1,17 @@
+type: project
+task: >-
+  Implement inilite.parse(text): parse a small INI dialect into a dict that maps each section name to
+  a dict of key to value, all strings. A line [name] starts a section (spaces inside the brackets are
+  stripped and the name is not empty); pairs before any section go in the section named by the empty
+  string. A pair is key = value, split at the first equals sign, with spaces stripped from both sides.
+  Blank lines are ignored, and so are lines whose first non-space character is a semicolon or a hash.
+  An inline comment starts at a semicolon or hash that follows a space or tab, outside quotes: a = 1 ; x
+  gives 1, but x#y stays as it is. A value that starts with a double quote runs to the closing quote:
+  it keeps its spaces and any semicolon or hash, a backslash-quote and a double backslash stand for a
+  quote and a backslash, and only an inline comment may follow the closing quote. A line that starts
+  with a space or tab right after a pair (comment lines in between are fine, a blank line ends it)
+  continues that pair's value, joined to it with one space. A later duplicate key wins and a repeated
+  section merges. A bad line raises ValueError whose message contains the text line N, with N counting
+  from 1: a line with no equals sign or an empty key, a malformed section header, an unterminated
+  quote, or text after the closing quote. Do not change the tests.
+project: projects/ini
