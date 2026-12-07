@@ -1,0 +1,15 @@
+type: project
+task: >-
+  Implement semverlite.compare(a, b) and semverlite.newest(versions) for Semantic Versioning 2.0.0
+  strings, MAJOR.MINOR.PATCH with an optional -PRERELEASE and an optional +BUILD. compare returns -1,
+  0 or 1 by precedence. Major, minor and patch compare as numbers. A version with a prerelease is
+  lower than the same version without one. Prerelease identifiers are separated by dots and compared
+  left to right: identifiers of only digits compare as numbers, other identifiers compare in ASCII
+  order, a digits-only identifier is lower than an alphanumeric one, and when every shared identifier
+  is equal the version with more identifiers is higher. Build metadata is ignored. Anything that is
+  not a valid version raises ValueError: exactly three numbers, no leading zeros in numbers or in
+  digits-only prerelease identifiers, non-empty identifiers made only of 0-9, A-Z, a-z and hyphen, no
+  surrounding spaces and no v prefix. newest(versions) returns the highest version as the original
+  text (the first one among equals) and raises ValueError for an empty list or an invalid version.
+  Do not change the tests.
+project: projects/semver

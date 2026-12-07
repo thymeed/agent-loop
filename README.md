@@ -320,8 +320,13 @@ harness checks first).
 - **Fixtures are frozen on purpose.** `evals/projects/slugify` is a copy of `projects/slugify_demo`
   so editing the demo cannot change eval numbers. `evals/FIXTURES.sha256` pins everything under
   `evals/`; the test suite fails if a fixture changes until you run
-  `python -m agent_loop.fixtures --update`, because earlier reports are no longer comparable after
+  `python -m agent_loop.fixtures evals --update` (the folder name is required), because earlier reports are no longer comparable after
   a change.
+- **Hard set.** `evals-hard/` holds three harder project tasks, `shlexlite`, `semver` and `ini`, that
+  the first screening run failed most of the time (rule and results in `experiments/hard-tasks.md`).
+  Run it by passing the folder: `.\.venv\Scripts\python.exe -m agent_loop.evals evals-hard --attempts 3 --label hard`.
+  It is pinned on its own (`evals-hard/FIXTURES.sha256`, checked by `python -m agent_loop.fixtures evals-hard`),
+  and its reference solutions are kept in `_smoke_test.py`, not in the folder.
 - Read the numbers with care: at 3-5 attempts per task, one flipped attempt moves a task by 20-33
   points. Treat differences of that size as noise and repeat before trusting them.
 
