@@ -50,3 +50,12 @@ Nulls are reported the same as wins. Reports go to `runs/evals/` with labels `cs
 "No code changes" was wrong: the `openai:` provider did not exist. It was added to `agent_loop/config.py`
 and accepts only an explicit loopback `http` address (a spec without one, or with any other host, is refused
 before a client is built). It needs `pip install -r requirements-openai.txt`.
+
+
+## Dated note, 2026-12-06: results (appended; the rule above is not edited)
+The status line at the top of this file predates the runs. Read from the report files in `runs/evals/`, both `finished: True`, no `--budget`:
+- csvrow, `csvrow-bigger-worker-20261206-041926-0683`: **10/10** against the control `csvrow-control-20261206-041032-67d8` at **1/10**, so d = 9. Decision table: d >= 6,
+  ADOPT-CANDIDATE. 0 errors, 0 escalations. Mean 163.0 s and 17,294 tokens per attempt (control: 35.7 s and 10,259, 9 escalations, 0 escalation passes).
+- Secondary measure (first worker reply applied at least one file block): not measured here.
+- Not adopted as the default worker: the follow-up, `csvrow-bigger-escalation.md`, tested the 35B on the escalation attempt only, and that variant became the default.
+  The candidate condition (the other five tasks, 3 attempts each, no more than one pass lost against the baseline) is recorded in that file for that variant; no five-task run of the bigger worker is recorded here.
