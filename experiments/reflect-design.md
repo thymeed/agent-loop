@@ -56,3 +56,62 @@ from the decision table. Nulls are reported the same as wins. Reports go to `run
   not controlled.
 - A task kept in the hard set because it failed once is easier to improve on than a random task (regression to the mean). The
   control here is a fresh run, which removes that part of the effect only.
+
+## Dated note, 2026-12-07: result and decision (appended; nothing above is edited)
+Outcome from the decision table: **NOT SHOWN**. The paired change over the 19 pairs is -11 points (interval -32 to +11) and
+includes 0, so it is a null. I decided the `reflect` variant stays off by default.
+
+Both runs used `experiments/caps.yaml` (control) and `experiments/reflect.yaml` (reflect) on `csvrow` plus `evals-hard/`,
+5 attempts per task, one run at a time. The control run was killed at the start of shlexlite attempt 5, so I kept it as it
+is: 19 attempts, `finished: False`. The reflect run has all 20. An earlier 3-attempt control partial
+(`reflect-control-20261206-223826-2f9c.json`) is left out. The compare pairs 19 attempts and leaves out one that exists only
+in the reflect report, shlexlite attempt 5 (checked from the two `results` lists).
+
+### Arms
+| Arm | Report | Attempts | Passed | csvrow | ini | semver | shlexlite | Errors |
+|-----|--------|----------|--------|--------|-----|--------|-----------|--------|
+| control | `reflect-control-20261206-230415-a204.json` | 19 | 7 | 4/5 | 0/5 | 1/5 | 2/4 | 1 |
+| reflect | `reflect-on-20261207-011951-d0ee.json` | 20 | 5 | 5/5 | 0/5 | 0/5 | 0/5 | 0 |
+
+An error counts as a failure. One error is fine: only more than 3 would have forced a rerun.
+
+### Paired change in pass rate, reflect minus control
+10,000 resamples of the pairs, seed 0.
+
+| Task | Pairs | Control | Reflect | Change | 95% interval | Reflect only | Control only |
+|------|-------|---------|---------|--------|--------------|--------------|--------------|
+| csvrow | 5 | 80% | 100% | +20% | [+0%, +60%] | 1 | 0 |
+| ini | 5 | 0% | 0% | +0% | [+0%, +0%] | 0 | 0 |
+| semver | 5 | 20% | 0% | -20% | [-60%, +0%] | 0 | 1 |
+| shlexlite | 4 | 50% | 0% | -50% | [-100%, +0%] | 0 | 2 |
+| ALL | 19 | 37% | 26% | -11% | [-32%, +11%] | 1 | 3 |
+
+Every interval includes 0. One flipped attempt moves a task by 20 points, so none of the per-task differences can be told
+from noise. `ini` was 0 of 5 in both arms, so no change could show there.
+
+### Secondary measures (reported, never decide)
+| Measure | Control (19) | Reflect (20) | Change |
+|---------|--------------|--------------|--------|
+| Mean tokens per attempt | 29,920 | 39,847 | +33% |
+| Mean seconds per attempt | 329.9 | 357.9 | +8.5% |
+| Escalated attempts | 18 | 20 | |
+| Escalation passes | 7 | 5 | |
+
+- Reflect calls: 60 in the 20 reflect traces, 3 per attempt. All 20 reflect attempts used 4 laps; the 5 passes were all
+  `csvrow`.
+- Reflection notes: I read the first note in four traces (ini 1, semver 1, shlexlite 1, csvrow 1). The ini note is specific:
+  it names the failing test `windows_line_endings_are_accepted` and the line to change. The semver note restates the
+  task as a five-item list of things the code did not do. The shlexlite note names backslash handling inside quotes and the
+  empty quoted string. The csvrow note says to strip spaces around fields, which the task forbids ("Do not strip spaces").
+  I did not check whether the other notes were correct.
+- Slow attempts (over 800 s) in the reflect run: ini 2 (873.5 s), shlexlite 2 (1004.9 s) and shlexlite 4 (1195.3 s). I did not look into
+  why.
+
+### What this does not show
+- The control is the killed run, so the compare prints "report A is not finished".
+- This is one run per arm on one machine, as stated in the limits above, so a difference between the runs from thermals or a
+  shared GPU is not controlled.
+- The interval over all pairs runs from -32 to +11 points: it rules out a gain of more than 11 points, but not a loss of up
+  to 32.
+- Every pass in both arms came after an escalation (7 of 7 in control, 5 of 5 in reflect), so the 35B did the passing work
+  in both arms.
