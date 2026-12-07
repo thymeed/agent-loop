@@ -368,8 +368,15 @@ harness checks first).
   `temperature` only (`model_options: {escalation: null}` in a patch clears that role's options, needed
   when a patch moves the role to an `openai:` model; a null for a role with no model is an error);
   a thinking model's reasoning is stripped from its answer before use.
-  A patch may also set `prompt_variants` (`real_path_example`, `no_plan`), which switch on prompt
+  A patch may also set `prompt_variants` (`real_path_example`, `no_plan`, `reflect`), which switch on prompt
   changes for experiments; an unknown name is an error, and the default is none.
+- **The `reflect` variant** (off by default; `experiments/reflect.yaml` turns it on). After a red lap, the
+  worker's model is asked for at most 6 short lines on which cases or rules the last attempt got wrong and what
+  to change, and the next prompt shows them (kept to 1,500 characters; nothing parses them). It costs one more
+  model call per red lap, also before the escalation call, and shows under its own `reflect` row in the token
+  table, not as a lap; its tokens count against `--budget`. `experiments/caps.yaml` is the matching control: the same output caps (`num_predict`) on
+  every Ollama role and no variant. Whether it helps is not known: the design is in
+  `experiments/reflect-design.md`, written before any run.
 - **Fixtures are frozen on purpose.** `evals/projects/slugify` is a copy of `projects/slugify_demo`
   so editing the demo cannot change eval numbers. `evals/FIXTURES.sha256` pins everything under
   `evals/`; the test suite fails if a fixture changes until you run

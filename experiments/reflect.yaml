@@ -1,0 +1,8 @@
+# The `reflect` variant (opt-in, off by default): after a red lap, the worker's model writes a few lines on what the
+# last attempt got wrong, and the next prompt shows them. The same output caps as experiments/caps.yaml, so the two
+# arms differ only by the variant. See experiments/reflect-design.md.
+prompt_variants: [reflect]
+model_options:
+  lead: {num_predict: 1024}
+  worker: {num_predict: 4096}
+  reviewer: {num_predict: 1024}
