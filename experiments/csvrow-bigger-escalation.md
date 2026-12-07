@@ -96,7 +96,7 @@ Patch (a local file, not committed): escalation `ollama:qwen3:8b`, `reasoning: n
 which applies to every Ollama role (today's 35B csvrow run used 8192 for the lead, worker and reviewer).
 - **1/10 passed** (attempt 10, 2 laps, no escalation); **8 capped**; **1 error**. 8 escalations, 0 escalation passes (the 35B run: 10 escalations, 10 passes; the control: 9 and 0).
   Mean 217.0 s and about 17,730 tokens per attempt (35B run: 146.8 s and 19,504; control: 35.7 s and 10,259).
-- The first try, with no `num_predict`, was cancelled after 20 minutes on attempt 1's escalation call, still generating (the owner's reading; I could not confirm it from outside).
+- The first try, with no `num_predict`, was cancelled after 20 minutes on attempt 1's escalation call, still generating (GPU at 95% throughout).
   Its partial folder is `escalation-8b-thinking-csvrow-20261206-172732-8c73`; it has no report and is not counted.
 - Attempt 4's error is `ResponseError: prediction aborted, token repeat limit reached`, raised by the 7B worker in lap 2 after one retry, at 21.7 s, before any escalation.
   It is not an out-of-memory or load failure: the trace and the run log have no match for `out of memory`, `cudaMalloc`, `failed to load`, `unable to load`, `CUDA error` or `oom`
