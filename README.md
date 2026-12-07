@@ -304,6 +304,14 @@ harness checks first).
 - Each attempt runs without a terminal (the owner call at the cap is `stop`), in its own thread,
   and the report `runs/evals/<label>-<timestamp>.json` is saved after every attempt, with a trace
   per attempt beside it. A failed attempt is recorded and the rest continue.
+- `--compare` also prints the **paired change in pass rate**, B minus A, per task and overall, with a
+  95% interval (`agent_loop/paired.py`). An attempt is paired with the same task and attempt number in
+  the other report; the interval comes from resampling those pairs 10,000 times with a fixed seed, so the
+  same two reports always print the same numbers. "includes 0: yes" means no change is within the
+  interval. Attempts that only one report has are left out and counted, and a report that stopped early
+  is flagged. The two attempts of a pair are independent runs, so pairing by number only keeps task
+  difficulty out of the difference; it does not make them matched samples. The interval says nothing
+  about runs made on other days or machines.
 - `--only a,b` picks tasks, `--attempts N` repeats each, `--budget TOKENS` stops an attempt at the
   first node boundary after its total passes that number.
 - **Experiments are small patches.** `AGENT_LOOP_CONFIG` names a YAML file layered over
@@ -471,10 +479,11 @@ not remove it.
 - `config.yaml` — per-role models (`provider:model`), per-role `model_options`, caps, timeouts, sandbox.
 - `agent_loop/` — the graph and its nodes (`state.py`, `nodes.py`, `graph.py`, `cli.py`), the checks
   (`checks.py`, `research.py`, `sandbox.py`, `workspace.py`), `config.py`, `tasks.py`, run records and
-  traces (`runs.py`, `trace.py`, `mailbox.py`), evals (`evals.py`, `fixtures.py`) and the dashboard
+  traces (`runs.py`, `trace.py`, `mailbox.py`), evals (`evals.py`, `paired.py`, `fixtures.py`) and the dashboard
   (`dashboard.py` with `web/`).
 - `tasks/`, `projects/` — example tasks and the demo project. `evals/` — frozen eval fixtures.
   `experiments/` — config patches for evals. `sandbox/Dockerfile` — the project test image, and
   `sandbox/verify_pytest.py` — snapshots pytest's files after its install and checks them at the
   end of the build.
-- `_smoke_test.py`, `jstests/` — Python and page-logic tests.
+- `_smoke_test.py`, `jstests/` — Python and page-logic tests. `testdata/reports/` — small fixed eval
+  reports the paired-interval tests read.
