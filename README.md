@@ -71,7 +71,8 @@ may have left the server running; the loop cannot stop a server started that way
 `runs/escalation-server.log`. The setting is off unless named. Your command holds a local path, so put it in
 `config.local.yaml` next to `config.yaml`; git ignores that file and the loop loads it by itself when it exists.
 It is layered after `config.yaml` and before the `AGENT_LOOP_CONFIG` patch, so the automatic start works
-with an experiment patch too (a key in the patch wins over the same key in `config.local.yaml`). An eval
+with an experiment patch too (a key in the patch wins over the same key in `config.local.yaml`). Setting the environment variable
+`AGENT_LOOP_NO_LOCAL_CONFIG=1` makes the loop skip the file; the test suite sets it, so no test starts your server. An eval
 report records `local_config: true` when the file was loaded, and nothing from it:
 
 ```yaml

@@ -31,6 +31,9 @@ DEFAULTS = {
 }
 
 LOCAL_CONFIG_NAME = "config.local.yaml"
+# Set to "1", it makes load_config skip config.local.yaml. The test suite sets it, so no test can start
+# the escalation server named in a developer's machine-local file.
+NO_LOCAL_CONFIG_ENV = "AGENT_LOOP_NO_LOCAL_CONFIG"
 CONFIG_PATH = Path(__file__).resolve().parent.parent / "config.yaml"
 DEFAULT_CONFIG_PATH = CONFIG_PATH
 
@@ -129,7 +132,8 @@ def load_config(path: Path = CONFIG_PATH, env=None) -> dict:
     if path.exists():
         _layer(cfg, path)
     local = path.with_name(LOCAL_CONFIG_NAME)  # machine-specific settings, ignored by git: layered before the patch
-    cfg["local_config"] = local.is_file()  # only the fact is recorded, never the file or its path
+    skip_local = (os.environ if env is None else env).get(NO_LOCAL_CONFIG_ENV) == "1"
+    cfg["local_config"] = local.is_file() and not skip_local  # only the fact is recorded, never the file or its path
     if cfg["local_config"]:
         _layer(cfg, local)
     override = override_path(env)
