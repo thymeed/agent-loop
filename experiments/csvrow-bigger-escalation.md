@@ -86,3 +86,32 @@ Caveats that stay attached to this decision:
 - Mean seconds per attempt on csvrow went from 35.7 to 146.8, and the easy tasks that never escalate were slower than in the baseline (cause not tested). Seconds on this GPU also depend
   on Ollama models sharing it: a fix that unloads them before the escalation call is in `agent_loop/nodes.py` (PR #9).
 - The default now needs PolyStrata running on 127.0.0.1:8080 and `requirements-openai.txt`. Without PolyStrata an attempt that reaches the escalation fails at that call; there is no start-up check yet.
+
+
+## Dated note, 2026-12-06 (evening): two runs on main `5f156ba` (appended; nothing above is edited)
+Both read from the report files in `runs/evals/`, both `finished: True`, no `--budget`.
+
+**Run 1: csvrow, 10 attempts, the old escalation model on the same terms as the 35B.** Report `escalation-8b-capped-csvrow-20261206-175005-32a6.json`.
+Patch (a local file, not committed): escalation `ollama:qwen3:8b`, `reasoning: null` (the model's own thinking), `num_predict: 12288`, and top-level `num_ctx: 16384`,
+which applies to every Ollama role (today's 35B csvrow run used 8192 for the lead, worker and reviewer).
+- **1/10 passed** (attempt 10, 2 laps, no escalation); **8 capped**; **1 error**. 8 escalations, 0 escalation passes (the 35B run: 10 escalations, 10 passes; the control: 9 and 0).
+  Mean 217.0 s and about 17,730 tokens per attempt (35B run: 146.8 s and 19,504; control: 35.7 s and 10,259).
+- The first try, with no `num_predict`, was cancelled after 20 minutes on attempt 1's escalation call, still generating (GPU at 95% throughout).
+  Its partial folder is `escalation-8b-thinking-csvrow-20261206-172732-8c73`; it has no report and is not counted.
+- Attempt 4's error is `ResponseError: prediction aborted, token repeat limit reached`, raised by the 7B worker in lap 2 after one retry, at 21.7 s, before any escalation.
+  It is not an out-of-memory or load failure: the trace and the run log have no match for `out of memory`, `cudaMalloc`, `failed to load`, `unable to load`, `CUDA error` or `oom`
+  (Ollama's own server log was not searched).
+- 7 of the 8 escalation calls ended at exactly 12,288 output tokens; the eighth used 10,827. The cap probably cut the thinking off, but the replies were not read, so this run does
+  not cleanly separate model size from the cap. It is also a different model family and quantization from the 35B, so it does not isolate size.
+
+**Run 2: all six tasks, 3 attempts each, default config, PolyStrata closed at the start (the loop started it).** Report `default-full-ondemand-20261206-182648-4038.json`
+(`local_config: true`, no patch).
+- **16/18 passed**: csvrow 2/3, slugify 2/3, fizzbuzz, intervals, palindrome, wordwrap 3/3 each. 0 errors. 7 escalations, 5 escalation passes
+  (csvrow 3 escalations, 2 passed; slugify 3, 2 passed; intervals 1, passed). The two failures are `capped` after the one escalation attempt.
+- 1,100.8 s in total (mean 61.2 s per attempt) and 116,091 tokens (mean about 6,450).
+- csvrow attempt 3: the 35B answered in 122 s with 6,756 output tokens (not cut off) and its patch left 6 of 11 tests failing (the first shown is `parse_row("a,,c,")` returning
+  `['a', '', 'c']`). Not read beyond the trace: why the 35B got those cases wrong.
+- Before the run nothing listened on 8080; after it ended nothing listens on 8080 and no process has `polystrata` or `8080` in its command line. The one `llama-server.exe` left belongs to Ollama
+  (its parent is `ollama.exe serve`).
+- Against the earlier same-day 35B runs (csvrow 10/10, the other five 15/15) this is csvrow 2/3 and the other five 14/15 (slugify 2/3). At these sample sizes one flip moves a task by 33 points,
+  so this is not a measured change.
