@@ -18,7 +18,7 @@ from pathlib import Path
 
 import httpx
 
-from . import paired, runs, server
+from . import paired, runs, server, trace
 from .cli import expand_task_files, run
 from .config import CONFIG
 from .tasks import load_task
@@ -40,6 +40,7 @@ def run_attempt(name: str, spec, attempt: int, stamp: str, out_dir: Path,
     started = time.monotonic()
     error = None
     values: dict = {}
+    spent = trace.start_count()
     try:
         with contextlib.redirect_stdout(io.StringIO()):
             values = run(
@@ -51,8 +52,9 @@ def run_attempt(name: str, spec, attempt: int, stamp: str, out_dir: Path,
                 timings=timings, max_tokens=max_tokens)
     except Exception as exc:  # one broken attempt (Ollama hiccup, Docker down) must not lose the rest
         error = _scrub(f"{type(exc).__name__}: {exc}")[:300]
-    tokens = {n: c.get("total", 0) for n, c in values.get("tokens", {}).items()}
-    calls = {n: c.get("calls", 0) for n, c in values.get("tokens", {}).items()}
+    counts = spent if error else values.get("tokens", {})  # an errored run has no final state
+    tokens = {n: c.get("total", 0) for n, c in counts.items()}
+    calls = {n: c.get("calls", 0) for n, c in counts.items()}
     passed = bool(values.get("approved") and values.get("tests_passed") and not values.get("outcome"))
     return {
         "task": name,

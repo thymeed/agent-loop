@@ -10,12 +10,14 @@ import time
 from pathlib import Path
 
 from .config import CONFIG
+from .state import merge_usage, usage
 from .workspace import SECRET_CONTENT
 
 MAX_TEXT = 50_000       # one prompt or reply; longer text is cut
 MAX_UPDATE_TEXT = 4_000  # one field of a node update
 _lock = threading.Lock()
 _sink: Path | None = None  # one run at a time per process, evals included
+_spent: dict = {}  # the state's `tokens` shape, for every call that returned since start_count()
 
 
 def begin(path: Path | None) -> None:
@@ -24,6 +26,14 @@ def begin(path: Path | None) -> None:
     _sink = path
     if path is not None:
         path.parent.mkdir(parents=True, exist_ok=True)
+
+
+def start_count() -> dict:
+    """Start a fresh token count and return it; llm_call fills it in. A run that raises returns no
+    state, and a node that raises records none of its own calls, so this is what is left to report."""
+    global _spent
+    _spent = {}
+    return _spent
 
 
 def clean(value, limit: int = MAX_TEXT) -> str:
@@ -78,6 +88,8 @@ def llm_call(role: str, model, prompt: str, model_of: str | None = None):
             emit("llm_error", role=role, seconds=round(time.monotonic() - started, 2),
                  error=clean(f"{type(exc).__name__}: {exc}", 400))
             raise
+    name = "escalate" if role == "escalation" else role  # the name the node reports its tokens under
+    _spent.update(merge_usage(_spent, {name: usage(resp)}))
     meta = getattr(resp, "usage_metadata", None) or {}
     emit("llm_end", role=role, seconds=round(time.monotonic() - started, 2), reply=clean(resp.content),
          tokens={k: int(meta.get(k) or 0) for k in ("input_tokens", "output_tokens", "total_tokens")})
