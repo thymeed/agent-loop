@@ -1,0 +1,7 @@
+# Treatment arm of experiments/escalate-design.md: one rejected lap, then the escalation as lap 2.
+# The same output caps as experiments/caps.yaml, so the two arms differ only by max_rejections.
+max_rejections: 1
+model_options:
+  lead: {num_predict: 1024}
+  worker: {num_predict: 4096}
+  reviewer: {num_predict: 1024}
