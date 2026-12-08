@@ -1936,6 +1936,73 @@ def test_run_eval_budget_stops_an_attempt_and_errors_do_not_stop_the_eval():
     assert evals.summarize(report["results"])[-1]["errors"] == 1
 
 
+class FailsOn(PromptLLM):
+    """A PromptLLM whose call number `bad` raises instead of returning."""
+
+    def __init__(self, reply, bad):
+        super().__init__(lambda _m: reply)
+        self.bad = bad
+
+    def invoke(self, msg):
+        if self.calls + 1 == self.bad:
+            self.calls += 1
+            raise RuntimeError("prediction aborted")
+        return super().invoke(msg)
+
+
+def _attempts(label, attempts=1):
+    tmp = pathlib.Path(tempfile.mkdtemp())
+    report, _ = evals.run_eval(_eval_tasks(tmp)[1:], attempts, label, out_root=tmp / "out", progress=lambda *_: None)
+    return report["results"]
+
+
+def test_errored_attempt_counts_the_calls_that_returned_even_inside_the_failing_node():
+    install()
+    agent_nodes.MODELS["worker"] = FailsOn(BROKEN, bad=3)  # lap 1, the reflection, then lap 2 raises
+    with _variants("reflect"):
+        [r] = _attempts("err-reflect")
+    assert r["result"] == "error" and r["passed"] is False, r
+    assert r["tokens"] == {"lead": 15, "worker": 15, "reviewer": 15, "reflect": 15}, r
+    assert r["total_tokens"] == 60 and r["laps"] == 1 and r["escalated"] is False, r
+
+
+def test_errored_attempt_after_the_escalation_reports_it_under_escalate():
+    install(code=BROKEN, escalation=GOOD)
+    laps = agent_nodes.MAX_REJECTIONS
+    agent_nodes.MODELS["reviewer"] = FailsOn("REJECTED: no", bad=laps + 1)  # the review of the escalation
+    with mock.patch.dict(agent_nodes.CONFIG["models"], {"escalation": "ollama:big"}):
+        [r] = _attempts("err-escalate")
+    assert r["result"] == "error" and r["passed"] is False, r
+    assert r["tokens"] == {"lead": 15, "worker": 15 * laps, "reviewer": 15 * laps, "escalate": 15}, r
+    assert r["total_tokens"] == 15 * (2 * laps + 2) and r["laps"] == laps + 1 and r["escalated"] is True, r
+
+
+def test_errored_attempt_carries_no_counts_over_from_the_attempt_before():
+    install()
+    agent_nodes.MODELS["lead"] = FailsOn("1. Do it", bad=2)  # attempt 2 fails on its very first call
+    first, second, third = _attempts("err-carry", 3)
+    assert first["passed"] and first["total_tokens"] == 45 and first["laps"] == 1, first
+    assert second["result"] == "error" and second["tokens"] == {}, second
+    assert second["total_tokens"] == 0 and second["laps"] == 0 and second["escalated"] is False, second
+    assert third["passed"] and third["total_tokens"] == 45, third
+
+
+def test_error_after_the_graph_finished_is_still_a_failed_attempt_with_its_tokens():
+    install()
+    with mock.patch.object(cli.runs, "write_record", side_effect=OSError("disk full")):
+        [r] = _attempts("err-late")
+    assert r["result"] == "error" and r["passed"] is False, r
+    assert r["tokens"] == {"lead": 15, "worker": 15, "reviewer": 15} and r["total_tokens"] == 45, r
+    assert r["laps"] == 1, r
+
+
+def test_successful_attempt_tokens_still_come_from_the_final_state():
+    install()
+    with _variants("no_plan"):  # the state lists lead with 0 although no call was made
+        [r] = _attempts("ok-no-plan")
+    assert r["passed"] and r["tokens"] == {"lead": 0, "worker": 15, "reviewer": 15}, r
+
+
 def test_config_override_and_model_preflight():
     import pathlib, tempfile
     from agent_loop import config
