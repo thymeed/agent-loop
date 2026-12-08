@@ -3704,8 +3704,8 @@ def test_the_shipped_experiment_files_change_only_what_they_say():
     results = {p.stem: config.load_config(config.CONFIG_PATH, env={**_NO_LOCAL, "AGENT_LOOP_CONFIG": str(p)})
                for p in sorted(experiments.glob("*.yaml"))}
     assert sorted(results) == ["caps", "control", "csvrow-bigger-escalation", "csvrow-bigger-worker", "csvrow-noplan",
-                               "csvrow-path", "csvrow-qwen3-worker", "reflect", "think-capped", "think-default",
-                               "think-off"], sorted(results)
+                               "csvrow-path", "csvrow-qwen3-worker", "escalate-control", "escalate-early", "reflect",
+                               "think-capped", "think-default", "think-off"], sorted(results)
     # the default: the 35B on a local openai: server, which takes no model options
     assert base["models"]["escalation"].startswith("openai:") and "@http://127.0.0.1:" in base["models"]["escalation"], base["models"]
     assert base["model_options"] == {}, base["model_options"]
@@ -3713,12 +3713,15 @@ def test_the_shipped_experiment_files_change_only_what_they_say():
     for name, cfg in results.items():
         if name not in ("csvrow-path", "csvrow-noplan", "reflect"):  # pinned exactly by the csvrow test above, and below
             assert cfg["prompt_variants"] == [], f"{name} must not switch on a prompt variant"
-        if name in ("caps", "reflect"):
+        if name in ("caps", "reflect", "escalate-control", "escalate-early"):
             assert cfg["models"] == base["models"], f"{name} must not change models (it keeps the default escalation)"
         elif name not in ("csvrow-qwen3-worker", "csvrow-bigger-worker", "csvrow-bigger-escalation"):
             assert cfg["models"] == old["models"], f"{name} must not change models (it keeps the Ollama escalation)"
-        assert {k: v for k, v in cfg.items() if k not in ("model_options", "models", "prompt_variants", "override")} == \
-            {k: v for k, v in base.items() if k not in ("model_options", "models", "prompt_variants", "override")}, \
+        may_differ = ("model_options", "models", "prompt_variants", "override")
+        if name == "escalate-early":  # its treatment, pinned below
+            may_differ += ("max_rejections",)
+        assert {k: v for k, v in cfg.items() if k not in may_differ} == \
+            {k: v for k, v in base.items() if k not in may_differ}, \
             f"{name} changes more than model options, models and prompt variants"
     assert results["control"]["models"] == old["models"] and results["control"]["model_options"] == old["model_options"], \
         "control is the old default: qwen3:8b with thinking off"
@@ -3726,11 +3729,16 @@ def test_the_shipped_experiment_files_change_only_what_they_say():
     assert results["think-default"]["model_options"]["escalation"] == {"reasoning": None}, "re-creates the old control"
     assert results["think-capped"]["model_options"]["escalation"] == {"reasoning": True, "num_predict": 4096}
     assert all(set(cfg["model_options"]) <= {"escalation"} for name, cfg in results.items()
-               if not name.startswith("csvrow-") and name not in ("caps", "reflect")), "only the escalation role is touched"
+               if not name.startswith("csvrow-") and name not in ("caps", "reflect", "escalate-control", "escalate-early")), \
+        "only the escalation role is touched"
     caps = {"lead": {"num_predict": 1024}, "worker": {"num_predict": 4096}, "reviewer": {"num_predict": 1024}}
     assert results["caps"]["model_options"] == caps and results["caps"]["prompt_variants"] == [], results["caps"]
     assert results["reflect"]["model_options"] == caps, "the two arms have the same output caps"
     assert results["reflect"]["prompt_variants"] == ["reflect"], "and differ only by the variant"
+    assert results["escalate-control"]["model_options"] == results["escalate-early"]["model_options"] == caps, \
+        "the two escalate arms have the same output caps"
+    assert results["escalate-control"]["max_rejections"] == base["max_rejections"] == 3, "control is today's setting"
+    assert results["escalate-early"]["max_rejections"] == 1, "the treatment escalates after one rejected lap"
     assert set(results["csvrow-qwen3-worker"]["model_options"]) == {"escalation", "worker"}
     big = results["csvrow-bigger-worker"]
     assert {r: m for r, m in big["models"].items() if r != "worker"} == {r: m for r, m in old["models"].items() if r != "worker"}, \
