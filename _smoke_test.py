@@ -3704,8 +3704,8 @@ def test_the_shipped_experiment_files_change_only_what_they_say():
     results = {p.stem: config.load_config(config.CONFIG_PATH, env={**_NO_LOCAL, "AGENT_LOOP_CONFIG": str(p)})
                for p in sorted(experiments.glob("*.yaml"))}
     assert sorted(results) == ["caps", "control", "csvrow-bigger-escalation", "csvrow-bigger-worker", "csvrow-noplan",
-                               "csvrow-path", "csvrow-qwen3-worker", "escalate-control", "escalate-early", "reflect",
-                               "think-capped", "think-default", "think-off"], sorted(results)
+                               "csvrow-path", "csvrow-qwen3-worker", "escalate-control", "escalate-early", "escalate-qwen4",
+                               "reflect", "think-capped", "think-default", "think-off"], sorted(results)
     # the default: the 35B on a local openai: server, which takes no model options
     assert base["models"]["escalation"].startswith("openai:") and "@http://127.0.0.1:" in base["models"]["escalation"], base["models"]
     assert base["model_options"] == {}, base["model_options"]
@@ -3715,7 +3715,7 @@ def test_the_shipped_experiment_files_change_only_what_they_say():
             assert cfg["prompt_variants"] == [], f"{name} must not switch on a prompt variant"
         if name in ("caps", "reflect", "escalate-control", "escalate-early"):
             assert cfg["models"] == base["models"], f"{name} must not change models (it keeps the default escalation)"
-        elif name not in ("csvrow-qwen3-worker", "csvrow-bigger-worker", "csvrow-bigger-escalation"):
+        elif name not in ("csvrow-qwen3-worker", "csvrow-bigger-worker", "csvrow-bigger-escalation", "escalate-qwen4"):
             assert cfg["models"] == old["models"], f"{name} must not change models (it keeps the Ollama escalation)"
         may_differ = ("model_options", "models", "prompt_variants", "override")
         if name == "escalate-early":  # its treatment, pinned below
@@ -3729,7 +3729,7 @@ def test_the_shipped_experiment_files_change_only_what_they_say():
     assert results["think-default"]["model_options"]["escalation"] == {"reasoning": None}, "re-creates the old control"
     assert results["think-capped"]["model_options"]["escalation"] == {"reasoning": True, "num_predict": 4096}
     assert all(set(cfg["model_options"]) <= {"escalation"} for name, cfg in results.items()
-               if not name.startswith("csvrow-") and name not in ("caps", "reflect", "escalate-control", "escalate-early")), \
+               if not name.startswith("csvrow-") and name not in ("caps", "reflect", "escalate-control", "escalate-early", "escalate-qwen4")), \
         "only the escalation role is touched"
     caps = {"lead": {"num_predict": 1024}, "worker": {"num_predict": 4096}, "reviewer": {"num_predict": 1024}}
     assert results["caps"]["model_options"] == caps and results["caps"]["prompt_variants"] == [], results["caps"]
@@ -3739,6 +3739,15 @@ def test_the_shipped_experiment_files_change_only_what_they_say():
         "the two escalate arms have the same output caps"
     assert results["escalate-control"]["max_rejections"] == base["max_rejections"] == 3, "control is today's setting"
     assert results["escalate-early"]["max_rejections"] == 1, "the treatment escalates after one rejected lap"
+    qwen4 = results["escalate-qwen4"]  # treatment of escalate-qwen4-design.md; its control is caps.yaml
+    assert qwen4["model_options"] == results["caps"]["model_options"] == caps, "the qwen4 arms have the same output caps"
+    assert "escalation" not in qwen4["model_options"], "the escalation stays uncapped, as in the control"
+    assert {r: m for r, m in qwen4["models"].items() if r != "escalation"} == \
+        {r: m for r, m in base["models"].items() if r != "escalation"}, "the qwen4 patch changes only the escalation"
+    assert qwen4["models"]["escalation"] == "openai:qwen4-35b-a3b-ud-q3_k_xl@http://127.0.0.1:8080/v1"
+    assert base["models"]["escalation"] == "openai:qwen3.6-35b-a3b-ud-q3_k_m@http://127.0.0.1:8080/v1", \
+        "the control escalation is today's Qwen 3.6"
+    assert qwen4["max_rejections"] == base["max_rejections"], "both qwen4 arms use config.yaml's max_rejections"
     assert set(results["csvrow-qwen3-worker"]["model_options"]) == {"escalation", "worker"}
     big = results["csvrow-bigger-worker"]
     assert {r: m for r, m in big["models"].items() if r != "worker"} == {r: m for r, m in old["models"].items() if r != "worker"}, \
