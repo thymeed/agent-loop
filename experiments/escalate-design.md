@@ -87,3 +87,60 @@ errors; then the paired table and which side of the rule applies. Nulls are repo
 - One machine, two runs one after the other: a drift between them (thermals, the GPU shared with other programs) is not
   controlled.
 - Four project tasks only. It says nothing about code or research tasks, which the same setting also controls.
+
+## Dated note, 2026-12-14: result and decision (appended; nothing above is edited)
+Outcome: **neither condition holds, so today's setting stays** (`max_rejections: 3`, the escalation as lap 4). Nothing in
+`config.yaml` changes.
+
+| Condition | Needed | Measured | Holds |
+|-----------|--------|----------|-------|
+| 1. Lower bound of the pass-rate change | `low` > -0.10 | `low` = -0.2625 (change -0.175, `high` -0.1) | no |
+| 2. Tokens per pass, early vs control | early <= 0.8 x control (92,790.05) | early 283,206.0 vs control 115,987.57 (2.44 x) | no |
+
+Both reports pass the config check: `max_rejections` 3 and 1, the same output caps, the same four models, no prompt
+variants, no budget, `finished: True`, 80 attempts each. Neither arm had an error, so no rerun was needed.
+
+- Control: `escalate-control-20261208-075731-3c46.json`, started 2026-12-08 07:57.
+- Early: `escalate-early-20261214-044039-2e08.json`, started 2026-12-14 04:40. The arms ran 6 days apart, not one right
+  after the other; drift between them is not controlled (see the limits above).
+- An earlier early run, `escalate-early-20261213-200909-e33d.json`, was stopped by my decision at 46 of 80 attempts so the PC
+  could be used for something else. It is `finished: False`, is left out, and the early arm was run again in full.
+  It had reached csvrow, ini and 6 semver attempts. Its csvrow was 15 of 20 (2 of them passed at lap 1, without an
+  escalation), against 9 of 20 in the full early run: the same arm moved by 6 passes on one task from one run to the next.
+
+### Arms
+| Arm | Passed | csvrow | ini | semver | shlexlite | Escalated | Escalation passes | Errors | Tokens per pass | Seconds per pass |
+|-----|--------|--------|-----|--------|-----------|-----------|-------------------|--------|-----------------|------------------|
+| control | 23/80 | 19/20 | 0/20 | 0/20 | 4/20 | 80 | 23 | 0 | 115,987.57 | 1,157.9 |
+| early | 9/80 | 9/20 | 0/20 | 0/20 | 0/20 | 80 | 9 | 0 | 283,206.0 | 3,021.3 |
+
+Every attempt in both arms escalated, and every pass came after the escalation.
+
+### Paired change in pass rate, early minus control
+80 pairs, 10,000 resamples, seed 0.
+
+| Task | Pairs | Control | Early | Change | 95% interval | Early only | Control only |
+|------|-------|---------|-------|--------|--------------|------------|--------------|
+| csvrow | 20 | 95% | 45% | -50% | [-70%, -30%] | 0 | 10 |
+| ini | 20 | 0% | 0% | +0% | [+0%, +0%] | 0 | 0 |
+| semver | 20 | 0% | 0% | +0% | [+0%, +0%] | 0 | 0 |
+| shlexlite | 20 | 20% | 0% | -20% | [-40%, -5%] | 0 | 4 |
+| ALL | 80 | 29% | 11% | -18% | [-26%, -10%] | 0 | 14 |
+
+There is no pair where only the early arm passed. Over all pairs the interval lies wholly below 0: this is a loss, not a
+null.
+
+### Secondary measures (reported, never decide)
+| Measure | Control | Early | Change |
+|---------|---------|-------|--------|
+| Total tokens, all 80 attempts | 2,667,714 | 2,548,854 | -4.5% |
+| Mean tokens per attempt | 33,346 | 31,861 | -4.5% |
+| Total seconds, all 80 attempts | 26,632 | 27,192 | +2.1% |
+| Mean seconds per attempt | 332.9 | 339.9 | +2.1% |
+
+Per attempt the early arm cost about the same as control, but it passed 9 times instead of 23, so the cost per pass went up.
+
+### What this does not show
+- Why the 35B passed less often when it came in at lap 2. I did not read the traces to find out.
+- Anything about code or research tasks, or about tasks the setup already passes without an escalation.
+- One run per arm on one machine, 6 days apart, so drift between the runs is not controlled.
