@@ -553,7 +553,7 @@ def _fake_ollama(loaded, seen):
             pass
 
     server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
     return server
 
 
@@ -635,7 +635,7 @@ class _FakeModelServer:
     def start(self):
         if self.httpd is None:
             self.httpd = self._http.HTTPServer(("127.0.0.1", self.port), self._handler)
-            self._threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+            self._threading.Thread(target=self.httpd.serve_forever, args=(0.05,), daemon=True).start()
 
     def close(self):
         if self.httpd is not None:
@@ -759,7 +759,8 @@ def test_escalation_server_is_started_again_when_it_died_and_stopped_when_the_pr
         fake.start()
         return procs[-1]
     try:
-        server = _escalation_server(fake, launcher=launcher, stops=[], register=registered.append)
+        server = _escalation_server(fake, launcher=launcher, stops=[], register=registered.append,
+                                    answers=lambda url: fake.httpd is not None)  # a refused connection costs ~2 s on Windows
         spec = _SPEC.format(url=fake.url)
         server.ensure_up(spec, _SETTINGS)
         assert registered == [server.shutdown], registered  # the stop at process exit is set up when it starts it
@@ -772,6 +773,10 @@ def test_escalation_server_is_started_again_when_it_died_and_stopped_when_the_pr
             before = len(procs)
             server.ensure_up(spec, _SETTINGS)
             assert len(procs) == before + 1, (code, procs)
+        fake.close()  # stopped after an escalation, then started again by the next one
+        server.shutdown()
+        server.ensure_up(spec, _SETTINGS)
+        assert len(registered) == 1, registered  # each start does not add another exit hook
     finally:
         fake.close()
 
@@ -903,6 +908,9 @@ def test_escalation_starts_the_server_first_then_unloads_ollama_then_calls():
             if self.fail:
                 raise InfrastructureError("did not answer")
 
+        def shutdown(self):
+            pass  # the stop after the call has its own test below
+
     spec, settings = "openai:big@http://127.0.0.1:8080/v1", {"start": ["x.bat"], "ready_timeout": 5}
     state = {"task": "is_palindrome", "plan": "1. Do it"}
     saved = agent_nodes.MODELS.get("escalation")
@@ -933,6 +941,354 @@ def test_escalation_starts_the_server_first_then_unloads_ollama_then_calls():
             agent_nodes.MODELS.pop("escalation", None)
         else:
             agent_nodes.MODELS["escalation"] = saved
+
+
+def test_escalation_stops_the_server_after_the_call_so_ollama_gets_the_gpu_back():
+    events = []
+
+    class Recorder:
+        def __init__(self, fail=False):
+            self.fail = fail
+
+        def invoke(self, _msg):
+            events.append("call")
+            if self.fail:
+                raise ValueError("model broke")
+            return SimpleNamespace(content=GOOD, usage_metadata={"input_tokens": 1, "output_tokens": 1, "total_tokens": 2})
+
+    class FakeServer:
+        def ensure_up(self, spec, settings):
+            events.append("server")
+
+        def shutdown(self):
+            events.append("shutdown")
+
+    spec, settings = "openai:big@http://127.0.0.1:8080/v1", {"start": ["x.bat"], "ready_timeout": 5}
+    state = {"task": "is_palindrome", "plan": "1. Do it"}
+    saved = agent_nodes.MODELS.get("escalation")
+    try:
+        with mock.patch.dict(agent_nodes.CONFIG["models"], {"escalation": spec}), \
+                mock.patch.dict(agent_nodes.CONFIG, {"escalation_server": settings}), \
+                mock.patch.object(agent_nodes, "unload_ollama_models", lambda: events.append("unload") or []), \
+                mock.patch.object(agent_nodes, "SERVER", FakeServer()):
+            agent_nodes.MODELS["escalation"] = Recorder()
+            agent_nodes.escalate(state)
+            assert events == ["server", "unload", "call", "shutdown"], events
+
+            events.clear()  # a call that fails still gives the GPU back, and the error still reaches the caller
+            agent_nodes.MODELS["escalation"] = Recorder(fail=True)
+            try:
+                agent_nodes.escalate(state)
+                raise AssertionError("the failed call was swallowed")
+            except ValueError:
+                pass
+            assert events == ["server", "unload", "call", "shutdown"], events
+
+        events.clear()  # an Ollama escalation model never touches the server
+        with mock.patch.dict(agent_nodes.CONFIG["models"], {"escalation": "ollama:qwen3:8b"}), \
+                mock.patch.object(agent_nodes, "SERVER", FakeServer()):
+            agent_nodes.MODELS["escalation"] = Recorder()
+            agent_nodes.escalate(state)
+        assert events == ["call"], events
+    finally:
+        if saved is None:
+            agent_nodes.MODELS.pop("escalation", None)
+        else:
+            agent_nodes.MODELS["escalation"] = saved
+
+
+def _fake_ollama_ps(body):
+    """An Ollama that answers GET /api/ps with `body`; returns (server, address)."""
+    import http.server
+    import json
+    import threading
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            data = json.dumps(body).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
+    return server, f"http://127.0.0.1:{server.server_port}"
+
+
+def test_ollama_models_off_gpu_names_models_not_wholly_in_vram_and_fails_closed():
+    import httpx
+    from agent_loop import config
+    server, host = _fake_ollama_ps({"models": [{"name": "gemma3:4b", "size": 100, "size_vram": 100},
+                                               {"name": "qwen2.5-coder:7b", "size": 100, "size_vram": 4}]})
+    try:
+        with mock.patch.dict(os.environ, {"OLLAMA_HOST": host}):
+            assert config.ollama_models_off_gpu("qwen2.5-coder:7b") == ["qwen2.5-coder:7b"]
+            assert config.ollama_models_off_gpu("gemma3:4b") == ["qwen2.5-coder:7b"]  # any model off the GPU counts
+            try:  # the model that answered is not listed: nothing was checked, so it stops
+                config.ollama_models_off_gpu("llama3:8b")
+                raise AssertionError("a model missing from the list passed the check")
+            except config.OffGpuError as exc:
+                assert "llama3:8b" in str(exc), exc
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    server, host = _fake_ollama_ps({"models": [{"name": "llama3:latest", "size": 5, "size_vram": 5}]})
+    try:  # a model named without a tag is listed as :latest
+        with mock.patch.dict(os.environ, {"OLLAMA_HOST": host}):
+            assert config.ollama_models_off_gpu("llama3") == []
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    server, host = _fake_ollama_ps({"models": []})  # nothing loaded right after a call: cannot tell, so it stops
+    try:
+        with mock.patch.dict(os.environ, {"OLLAMA_HOST": host}):
+            try:
+                config.ollama_models_off_gpu("gemma3:4b")
+                raise AssertionError("an empty list passed the check")
+            except config.OffGpuError:
+                pass
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    server, host = _fake_ollama_ps({"models": [{"name": "gemma3:4b"}]})  # no sizes: cannot tell, so it stops
+    try:
+        with mock.patch.dict(os.environ, {"OLLAMA_HOST": host}):
+            try:
+                config.ollama_models_off_gpu("gemma3:4b")
+                raise AssertionError("an answer without sizes passed the check")
+            except config.OffGpuError:
+                pass
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    class Down:  # Ollama down; a real refused connection costs ~2 s on Windows
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def get(self, url, *args, **kwargs):
+            raise httpx.ConnectError("connection refused")
+    with mock.patch.dict(os.environ, {"OLLAMA_HOST": "http://127.0.0.1:11434"}), mock.patch.object(httpx, "Client", Down):
+        try:
+            config.ollama_models_off_gpu("gemma3:4b")
+            raise AssertionError("an unanswered check passed")
+        except config.OffGpuError:
+            pass
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("a request was made for a non-local Ollama")
+    with mock.patch.dict(os.environ, {"OLLAMA_HOST": "http://192.0.2.1:11434"}), mock.patch.object(httpx, "Client", refuse):
+        try:
+            config.ollama_models_off_gpu("gemma3:4b")
+            raise AssertionError("a non-local Ollama passed the check")
+        except config.OffGpuError:
+            pass
+
+    with mock.patch.dict(os.environ, {"OLLAMA_HOST": "http://[::1:11434"}), mock.patch.object(httpx, "Client", refuse):
+        try:  # a malformed address stops the run as an OffGpuError, not as a stray ValueError
+            config.ollama_models_off_gpu("gemma3:4b")
+            raise AssertionError("a malformed OLLAMA_HOST passed the check")
+        except config.OffGpuError:
+            pass
+        assert config.unload_ollama_models() == []  # the unload shares the parsing and still never fails
+
+
+def test_llm_call_stops_the_run_when_ollama_ran_the_model_on_the_cpu():
+    from agent_loop import config, trace
+    seen = []
+
+    class Model:
+        def invoke(self, _msg):
+            return SimpleNamespace(content="ok", usage_metadata={"input_tokens": 1, "output_tokens": 1, "total_tokens": 2})
+
+    def checker(off):
+        return lambda answered: seen.append(answered) or off
+
+    models = {"worker": "ollama:qwen2.5-coder:7b", "escalation": "openai:big@http://127.0.0.1:8080/v1"}
+    with mock.patch.dict(trace.CONFIG["models"], models):
+        with mock.patch.dict(trace.CONFIG, {"ollama_gpu_only": True}):
+            with mock.patch.object(trace, "ollama_models_off_gpu", checker(["qwen2.5-coder:7b"])):
+                try:
+                    trace.llm_call("worker", Model(), "p")
+                    raise AssertionError("a CPU-run model did not stop the run")
+                except config.OffGpuError as exc:
+                    assert "qwen2.5-coder:7b" in str(exc), exc
+                try:  # the reflection step answers with the worker's model: checked the same way
+                    trace.llm_call("reflect", Model(), "p", model_of="worker")
+                    raise AssertionError("the reflection step was not checked")
+                except config.OffGpuError:
+                    pass
+            with mock.patch.object(trace, "ollama_models_off_gpu", checker([])):
+                assert trace.llm_call("worker", Model(), "p").content == "ok"  # all in VRAM: goes on
+            assert seen[-1] == "qwen2.5-coder:7b", seen  # the model that answered is the one looked for
+            seen.clear()
+            with mock.patch.object(trace, "ollama_models_off_gpu", checker(["x"])):
+                trace.llm_call("escalation", Model(), "p")  # not an Ollama model: nothing to check
+            assert seen == [], seen
+        with mock.patch.dict(trace.CONFIG, {"ollama_gpu_only": False}), \
+                mock.patch.object(trace, "ollama_models_off_gpu", checker(["x"])):
+            trace.llm_call("worker", Model(), "p")  # the setting is off: nothing is checked
+        assert seen == [], seen
+
+
+def test_run_eval_stops_at_once_when_a_model_ran_on_the_cpu_and_keeps_the_report():
+    import json, pathlib, tempfile
+    from agent_loop import config, trace
+    tmp = pathlib.Path(tempfile.mkdtemp(dir=_SCRATCH))
+    files = _eval_tasks(tmp)[1:]                       # good.yaml only
+    install()
+    messages = []
+    with mock.patch.dict(trace.CONFIG, {"ollama_gpu_only": True}), \
+            mock.patch.dict(trace.CONFIG["models"], {"lead": "ollama:gemma3:4b"}), \
+            mock.patch.object(trace, "ollama_models_off_gpu", lambda answered: ["gemma3:4b", str(pathlib.Path.home())]):
+        try:
+            evals.run_eval(files, 3, "cpu", out_root=tmp / "out", progress=messages.append)
+            raise AssertionError("the eval went on with a model on the CPU")
+        except config.OffGpuError:
+            pass
+    assert len(messages) == 1 and messages[0].startswith("stopped: ") and "gemma3:4b" in messages[0], messages
+    reports = list((tmp / "out").glob("cpu-*.json"))
+    assert len(reports) == 1, reports
+    saved = json.loads(reports[0].read_text(encoding="utf-8"))
+    assert saved["results"] == [] and saved["finished"] is False, saved  # no attempt counted, none ran after
+    assert "gemma3:4b" in saved["stopped"] and "CPU" in saved["stopped"], saved  # the report says why it stopped
+    home = str(pathlib.Path.home())
+    assert home not in saved["stopped"] and home not in messages[0], (saved, messages)  # both scrubbed
+
+
+def test_stop_tree_waits_until_every_process_of_the_server_has_exited():
+    from agent_loop import server as server_mod
+    log, now = [], [0.0]
+
+    class Proc:
+        pid = 10
+
+        def poll(self):
+            return None
+
+        def wait(self, timeout=None):
+            log.append("root gone")
+
+    def sleep(seconds):
+        now[0] += seconds
+
+    left = {"nt": [11, 12], "posix": [10]}  # the engine still runs a moment after the root is gone
+    def alive(pid):
+        log.append(("alive?", pid))
+        return pid in left["nt"] and now[0] < 1.0
+
+    def group_alive(pgid):
+        log.append(("group?", pgid))
+        return now[0] < 1.0
+
+    with mock.patch.object(server_mod.subprocess, "run", lambda *a, **k: log.append("kill")), \
+            mock.patch.object(server_mod, "_signal_group", lambda *a: log.append("kill")):
+        server_mod.stop_tree(Proc(), descendants=lambda pid: [11, 12], alive=alive, group_alive=group_alive,
+                             sleep=sleep, clock=lambda: now[0])
+    assert log[:2] == ["kill", "root gone"], log
+    assert 1.0 <= now[0] < 2.0, now  # it waited for the tree, and stopped waiting once it had exited
+    checks = [e for e in log[2:] if isinstance(e, tuple)]
+    assert checks and checks[-1][0] in ("alive?", "group?"), log
+
+    log.clear(); now[0] = 0.0  # a tree that never exits: the wait ends at EXIT_WAIT, it does not hang
+    with mock.patch.object(server_mod.subprocess, "run", lambda *a, **k: log.append("kill")), \
+            mock.patch.object(server_mod, "_signal_group", lambda *a: log.append("kill")):
+        server_mod.stop_tree(Proc(), descendants=lambda pid: [11], alive=lambda pid: True,
+                             group_alive=lambda pgid: True, sleep=sleep, clock=lambda: now[0])
+    assert server_mod.EXIT_WAIT <= now[0] < server_mod.EXIT_WAIT + 1, now
+
+
+def test_stop_tree_never_raises_from_its_wait_and_says_when_it_cannot_list_the_tree():
+    from agent_loop import server as server_mod
+    warnings, now = [], [0.0]
+
+    class Proc:
+        pid = 10
+
+        def poll(self):
+            return None
+
+        def wait(self, timeout=None):
+            pass
+
+    def sleep(seconds):
+        now[0] += seconds
+
+    failed = subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="")
+    for name, outcome in [("hung", subprocess.TimeoutExpired("tool", 5)),
+                          ("missing", FileNotFoundError("tool")),
+                          ("failed", failed)]:
+        def run(*args, _outcome=outcome, **kwargs):
+            if isinstance(_outcome, BaseException):
+                raise _outcome
+            return _outcome
+        with mock.patch.object(server_mod.subprocess, "run", run):
+            assert server_mod._windows_descendants(10) is None, name  # a failed query is None, not an empty tree
+            if name != "failed":  # tasklist exits 0 when no process matches, so only errors are failures
+                assert server_mod._windows_alive(11) is False, name  # treated as gone, no error
+
+    with mock.patch.object(server_mod.subprocess, "run", lambda *a, **k: None), \
+            mock.patch.object(server_mod, "_signal_group", lambda *a: None), \
+            mock.patch.object(server_mod.os, "name", "nt"):
+        server_mod.stop_tree(Proc(), descendants=lambda pid: None, alive=lambda pid: True,
+                             sleep=sleep, clock=lambda: now[0], warn=warnings.append)
+    assert len(warnings) == 1 and "could not list" in warnings[0], warnings
+    assert now[0] == 0.0, now  # nothing to wait for beyond the first process
+
+
+def test_stopping_the_server_never_raises_when_the_kill_or_the_warning_fails():
+    import io
+    from agent_loop import server as server_mod
+
+    class Proc:
+        pid = 10
+
+        def poll(self):
+            return None
+
+        def wait(self, timeout=None):
+            pass
+
+    def no_taskkill(*args, **kwargs):
+        raise FileNotFoundError("taskkill")
+    with mock.patch.object(server_mod.subprocess, "run", no_taskkill), mock.patch.object(server_mod.os, "name", "nt"):
+        server_mod.stop_tree(Proc(), descendants=lambda pid: [], alive=lambda pid: False)
+
+    def denied(pid, sig):
+        raise PermissionError("not ours")
+    with mock.patch.object(server_mod.os, "killpg", denied, create=True):
+        server_mod._signal_group(Proc(), 15)
+
+    closed = io.StringIO()
+    closed.close()
+    with mock.patch.object(server_mod.sys, "stderr", closed):
+        server_mod._warn("could not list the processes")
+
+
+def test_ollama_gpu_only_must_be_true_or_false():
+    from agent_loop import config
+    path = _SCRATCH / "gpu-only-config.yaml"
+    path.write_text("ollama_gpu_only: \"yes\"\n", encoding="utf-8")
+    try:
+        config.load_config(path, env={"AGENT_LOOP_NO_LOCAL_CONFIG": "1"})
+        raise AssertionError("a non-boolean ollama_gpu_only was accepted")
+    except ValueError as exc:
+        assert "ollama_gpu_only" in str(exc), exc
+    path.write_text("ollama_gpu_only: true\n", encoding="utf-8")
+    assert config.load_config(path, env={"AGENT_LOOP_NO_LOCAL_CONFIG": "1"})["ollama_gpu_only"] is True
+    assert config.DEFAULTS["ollama_gpu_only"] is False  # off unless a machine turns it on
 
 
 def test_escalation_server_setting_is_checked_when_the_config_loads():
@@ -1684,7 +2040,8 @@ def test_hard_eval_tasks_are_satisfiable_but_not_already_solved():
     assert sorted(HARD_REFERENCE_SOLUTIONS) == names, sorted(HARD_REFERENCE_SOLUTIONS)
     assert not [p for p in (repo / "evals-hard").rglob("ref*.py")], "a reference solution is inside evals-hard/"
 
-    for name, (rel, solution) in HARD_REFERENCE_SOLUTIONS.items():
+    def check(name):  # one task: fails as shipped, passes with the reference solution
+        rel, solution = HARD_REFERENCE_SOLUTIONS[name]
         spec = load_task(str(repo / "evals-hard" / f"{name}.yaml"))
         assert spec.kind == "project" and pathlib.Path(spec.project).is_dir(), spec
         copy = pathlib.Path(tempfile.mkdtemp()) / name
@@ -1694,6 +2051,10 @@ def test_hard_eval_tasks_are_satisfiable_but_not_already_solved():
         (copy / rel).write_bytes(solution.encode("utf-8"))
         fixed = _pytest_in(copy)
         assert fixed.returncode == 0, f"{name}: reference solution fails\n{fixed.stdout}"
+
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=3) as pool:  # three tasks side by side: 3 pytest processes at most
+        list(pool.map(check, names))  # list() re-raises the first failing task's assertion
 
 
 def test_shipped_eval_tasks_are_satisfiable_but_not_already_solved():
@@ -2304,7 +2665,7 @@ def _dashboard(root):
     import threading
     from agent_loop import dashboard
     server = dashboard.Dashboard(root, port=0, token="testtoken")
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
     thread.start()
     try:
         yield _Client(server)
@@ -3148,9 +3509,20 @@ def _verifier(mode, constraints, snapshot, site, python=None):
     return subprocess.run(cmd, capture_output=True, text=True)
 
 
+_PRISTINE_RECORDED = []  # one recorded copy per test run; its snapshot holds relative paths only
+
+
 def _recorded(root, prepare=None):
     """A copy of the pytest set with a snapshot of it, taken as the Dockerfile takes it: right after the
-    pytest install and before the requirements. prepare(site) may change the copy before the snapshot."""
+    pytest install and before the requirements. prepare(site) may change the copy before the snapshot.
+    Without prepare, the copy and its snapshot are made once and copied (the snapshot step takes ~2 s)."""
+    import pathlib, shutil, tempfile
+    if prepare is None:
+        if not _PRISTINE_RECORDED:
+            _PRISTINE_RECORDED.append(_recorded(pathlib.Path(tempfile.mkdtemp()) / "pristine", prepare=lambda site: None))
+        pristine = _PRISTINE_RECORDED[0][2].parent
+        shutil.copytree(pristine, root, dirs_exist_ok=True)
+        return root / "d" / "d" / "d" / "site", root / "constraints.txt", root / "snapshot.json"
     site, constraints = _copy_pytest_set(root)
     if prepare:
         prepare(site)

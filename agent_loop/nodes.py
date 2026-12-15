@@ -209,10 +209,16 @@ def escalate(s: State):
     """One attempt by the stronger model at the cap; its tokens are reported separately."""
     note, spent = reflection(s)  # before the server start: that unloads the Ollama model the note needs
     spec = CONFIG["models"].get("escalation", "ollama:")
-    if spec.partition(":")[0] != "ollama":
+    prompt = _with_reflection(_worker_prompt(s), note)
+    if spec.partition(":")[0] == "ollama":
+        resp = trace.llm_call("escalation", MODELS["escalation"], prompt)
+    else:
         SERVER.ensure_up(spec, CONFIG["escalation_server"])  # first, so a failed start leaves Ollama alone
         unload_ollama_models()  # a server on this GPU needs the VRAM the idle Ollama models hold
-    resp = trace.llm_call("escalation", MODELS["escalation"], _with_reflection(_worker_prompt(s), note))
+        try:
+            resp = trace.llm_call("escalation", MODELS["escalation"], prompt)
+        finally:
+            SERVER.shutdown()  # gives the GPU back to Ollama's next role; a server we did not start stays up
     return {"work": answer_text(resp), "escalated": True, "tokens": {"escalate": usage(resp), **spent},
             **_reflect_update(note)}
 

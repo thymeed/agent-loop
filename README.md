@@ -62,9 +62,11 @@ Before an escalation call to an `openai:` model, the loop asks this machine's Ol
 **Starting the server on demand.** Set `escalation_server` and the loop starts the server itself when it
 is down. Before an escalation to an `openai:` model, if `<address>/models` does not answer with HTTP 200,
 the loop runs `start` (the command, then its arguments), waits until that address answers, then unloads
-Ollama and makes the call. `ready_timeout` is the wait in seconds (default 300). The server stays up until
-the process ends (one `loop.py` or `evals.py` command) and is stopped then, with the processes it started,
-only if the loop started it; a server you started yourself is never stopped. If the command cannot run, exits
+Ollama and makes the call. `ready_timeout` is the wait in seconds (default 300). Right after the call, even one
+that fails, the loop stops the server, with the processes it started, and waits (up to 30 s) until all of them
+have exited, so the Ollama models get the GPU back for the next step (on Windows, if the process list cannot be
+read, it says so on stderr and waits for the first process only); the next escalation starts it again. It stops only a server the loop started; a server you
+started yourself is never stopped. If the command cannot run, exits
 with an error before the server answers, or the timeout passes, the run ends with an `InfrastructureError`
 (an eval attempt is counted as an error, not a failed attempt). A launcher that exits with code 0 is not an error, since it
 may have left the server running; the loop cannot stop a server started that way. The server's output goes to
@@ -80,6 +82,14 @@ escalation_server:
   start: ["C:\\path\\to\\your\\start-polystrata.bat"]
   ready_timeout: 300
 ```
+
+**Stopping when Ollama falls back to the CPU.** Set `ollama_gpu_only: true` (off by default; a machine setting,
+so `config.local.yaml` is a good place) and, after every call to an `ollama:` model, the loop asks this machine's
+Ollama (`/api/ps`) where its loaded models are. If any is not wholly in VRAM, the run stops with an `OffGpuError`;
+it also stops when that cannot be checked (Ollama not on this machine, no answer, no sizes in the answer, or
+the model that just answered not in the list).
+`evals.py` does not count it as one attempt's error: it saves the report so far, without the attempt that was
+running, and stops the whole eval.
 
 Before the first attempt, `evals.py` asks every `openai:` server in the config for `<address>/models` and stops, naming
 each one that does not answer with HTTP 200. The escalation server is not asked when `escalation_server` is set, since the loop starts it
