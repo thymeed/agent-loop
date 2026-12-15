@@ -20,7 +20,7 @@ import httpx
 
 from . import paired, runs, server, trace
 from .cli import expand_task_files, run
-from .config import CONFIG
+from .config import CONFIG, OffGpuError
 from .tasks import load_task
 
 EVALS_DIR = runs.RUNS_DIR / "evals"
@@ -50,6 +50,8 @@ def run_attempt(name: str, spec, attempt: int, stamp: str, out_dir: Path,
                 protected=spec.protected, resume_with="stop",
                 thread=f"{stamp}-{name}-{attempt}", runs_dir=out_dir,
                 timings=timings, max_tokens=max_tokens)
+    except OffGpuError:  # not one broken attempt: every later one would crawl on the CPU too
+        raise
     except Exception as exc:  # one broken attempt (Ollama hiccup, Docker down) must not lose the rest
         error = _scrub(f"{type(exc).__name__}: {exc}")[:300]
     counts = spent if error else values.get("tokens", {})  # an errored run has no final state
@@ -121,6 +123,11 @@ def run_eval(task_files: list[str], attempts: int, label: str, *, out_root: Path
         report["finished"] = True
     except KeyboardInterrupt:
         progress("interrupted: the report so far is saved")
+    except OffGpuError as exc:
+        report["stopped"] = _scrub(str(exc))[:300]
+        save_report(report, report_path)
+        progress(f"stopped: {report['stopped']}; the report so far is saved")
+        raise
     save_report(report, report_path)
     return report, report_path
 

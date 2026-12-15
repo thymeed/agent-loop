@@ -28,6 +28,7 @@ DEFAULTS = {
     "max_context_chars": 12_000,
     "project_memory": "512m",
     "project_test_timeout": 120,
+    "ollama_gpu_only": False,
 }
 
 LOCAL_CONFIG_NAME = "config.local.yaml"
@@ -143,6 +144,8 @@ def load_config(path: Path = CONFIG_PATH, env=None) -> dict:
     _check_model_options(cfg)
     _check_prompt_variants(cfg)
     _check_escalation_server(cfg)
+    if not isinstance(cfg["ollama_gpu_only"], bool):
+        raise ValueError(f"ollama_gpu_only must be true or false, got {cfg['ollama_gpu_only']!r}")
     if cfg["sandbox"] not in ("docker", "local"):
         raise ValueError(f"sandbox must be 'docker' or 'local', got {cfg['sandbox']!r}")
     if cfg["sandbox"] == "local" and (os.environ if env is None else env).get("AGENT_LOOP_ALLOW_LOCAL") != "1":
@@ -202,6 +205,53 @@ def make_llm(spec: str, options: dict | None = None):
     raise ValueError(f"unknown provider {provider!r} in {spec!r}")
 
 
+class OffGpuError(RuntimeError):
+    """An Ollama model ran (partly) on the CPU while `ollama_gpu_only` is set: the whole run stops."""
+
+
+def _ollama_base() -> str | None:
+    """This machine's Ollama address from OLLAMA_HOST, or None when it is not on this machine."""
+    from urllib.parse import urlsplit
+    host = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434")
+    if "://" not in host:
+        host = "http://" + host
+    parts = urlsplit(host)
+    if parts.hostname not in (*LOOPBACK_HOSTS, "localhost"):
+        return None
+    return f"{parts.scheme}://{parts.netloc}"
+
+
+def _tagged(name: str) -> str:
+    return name if ":" in name else name + ":latest"  # how Ollama lists a model named without a tag
+
+
+def ollama_models_off_gpu(answered: str) -> list[str]:
+    """Names of the loaded Ollama models that are not wholly in VRAM (`size_vram` below `size`).
+
+    `answered` is the model that has just answered; it must be in the list, or nothing was checked.
+    Fails closed: when the check cannot be made (Ollama not on this machine, not answering, an
+    answer without the sizes, or `answered` not loaded), it raises OffGpuError, because the run
+    must not go on unchecked."""
+    import httpx
+    try:
+        base = _ollama_base()
+    except ValueError as exc:  # a malformed OLLAMA_HOST
+        raise OffGpuError(f"could not check where Ollama's models run: OLLAMA_HOST: {exc}") from exc
+    if base is None:
+        raise OffGpuError("ollama_gpu_only is set but Ollama is not on this machine, so its GPU use cannot be checked")
+    try:
+        # trust_env=False: same reason as the ChatOllama client, no proxy from the environment.
+        with httpx.Client(trust_env=False, timeout=5) as client:
+            models = client.get(f"{base}/api/ps").raise_for_status().json()["models"]
+        off = [m["name"] for m in models if int(m["size_vram"]) < int(m["size"])]
+        loaded = [_tagged(m["name"]) for m in models]
+    except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+        raise OffGpuError(f"could not check where Ollama's models run: {type(exc).__name__}: {exc}") from exc
+    if _tagged(answered) not in loaded:
+        raise OffGpuError(f"{answered} was not loaded right after its call, so where it ran cannot be checked")
+    return off
+
+
 def unload_ollama_models() -> list[str]:
     """Ask Ollama to unload every model it has loaded; returns the names it was asked to unload.
 
@@ -210,16 +260,11 @@ def unload_ollama_models() -> list[str]:
     needs, and it runs slower. Best effort: Ollama down, not on this machine, or any error leaves the models
     loaded and the run goes on. Only this machine's Ollama is asked (127.0.0.1, ::1 or localhost)."""
     import httpx
-    from urllib.parse import urlsplit
-    host = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434")
-    if "://" not in host:
-        host = "http://" + host
     unloaded: list[str] = []
     try:
-        parts = urlsplit(host)
-        if parts.hostname not in (*LOOPBACK_HOSTS, "localhost"):
+        base = _ollama_base()
+        if base is None:
             return unloaded
-        base = f"{parts.scheme}://{parts.netloc}"
         # trust_env=False: same reason as the ChatOllama client, no proxy from the environment.
         with httpx.Client(trust_env=False, timeout=5) as client:
             loaded = [m["name"] for m in client.get(f"{base}/api/ps").json().get("models", [])]

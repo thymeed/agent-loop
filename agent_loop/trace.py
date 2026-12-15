@@ -9,7 +9,7 @@ import threading
 import time
 from pathlib import Path
 
-from .config import CONFIG
+from .config import CONFIG, OffGpuError, ollama_models_off_gpu
 from .state import merge_usage, usage
 from .workspace import SECRET_CONTENT
 
@@ -87,6 +87,15 @@ def llm_call(role: str, model, prompt: str, model_of: str | None = None):
                 continue
             emit("llm_error", role=role, seconds=round(time.monotonic() - started, 2),
                  error=clean(f"{type(exc).__name__}: {exc}", 400))
+            raise
+    spec = CONFIG["models"].get(model_of or role, "")
+    if CONFIG.get("ollama_gpu_only") and spec.startswith("ollama:"):
+        try:
+            off = ollama_models_off_gpu(spec.partition(":")[2])  # right after the call, while that model is loaded
+            if off:
+                raise OffGpuError(f"Ollama ran {', '.join(off)} partly on the CPU; ollama_gpu_only stops the run")
+        except OffGpuError as exc:
+            emit("llm_error", role=role, seconds=round(time.monotonic() - started, 2), error=clean(str(exc), 400))
             raise
     name = "escalate" if role == "escalation" else role  # the name the node reports its tokens under
     _spent.update(merge_usage(_spent, {name: usage(resp)}))
