@@ -59,23 +59,42 @@ A null for a role that has no model is an error, so a misspelled role name canno
 Before an escalation call to an `openai:` model, the loop asks this machine's Ollama to unload the models it has loaded
 (`keep_alive: 0`), because they hold VRAM the other server needs; if Ollama cannot be reached, the run goes on.
 
-**Starting the server on demand.** Set `escalation_server` and the loop starts the server itself when it
-is down. Before an escalation to an `openai:` model, if `<address>/models` does not answer with HTTP 200,
-the loop runs `start` (the command, then its arguments), waits until that address answers, then unloads
-Ollama and makes the call. `ready_timeout` is the wait in seconds (default 300). Right after the call, even one
-that fails, the loop stops the server, with the processes it started, and waits (up to 30 s) until all of them
-have exited, so the Ollama models get the GPU back for the next step (on Windows, if the process list cannot be
-read, it says so on stderr and waits for the first process only); the next escalation starts it again. It stops only a server the loop started; a server you
-started yourself is never stopped. If the command cannot run, exits
-with an error before the server answers, or the timeout passes, the run ends with an `InfrastructureError`
-(an eval attempt is counted as an error, not a failed attempt). A launcher that exits with code 0 is not an error, since it
-may have left the server running; the loop cannot stop a server started that way. The server's output goes to
+**Starting the server on demand.** Set `escalation_server` and the loop starts the server itself when it is down.
+Before an escalation to an `openai:` model, if `<address>/models` does not answer with HTTP 200, the loop runs
+`start` (the command, then its arguments), waits until that address answers, then unloads Ollama and makes the
+call. `ready_timeout` is the wait in seconds (default 300). If something else already accepts connections at that
+address, the loop does not launch onto it: the run ends with an `InfrastructureError`. Right after the call, even
+one that fails, the loop stops the server, with the processes it started, and waits (up to 30 s) until all of them
+have exited and the address no longer answers, so the Ollama models get the GPU back for the next step (it says so
+on stderr if the address still answers after 30 s, or, on Windows, if the job object that holds the server cannot
+be used: a running launcher is still stopped with its tree, but what an exited launcher left behind is not); the
+next escalation starts it again. It stops only a server the loop started; a server you started yourself is never
+stopped. If the command cannot run, exits with an error before the server answers, or the timeout passes, the run
+ends with an `InfrastructureError` (an eval attempt is counted as an error, not a failed attempt). A launcher that
+exits with code 0 is not an error, since it may have left the server running; the loop still stops what the
+launcher left behind, also when it exits with an error and before it starts the launcher again, and it waits until
+the old server no longer answers before it does. On Windows, the launcher is put in a job object right after it
+starts; the processes it starts from then on are in the job too, and the stop terminates the job and waits (up to
+30 s) until no process in it is running (it says so on stderr if some still are). A child the launcher started
+before it was put in the job is not covered. If the job cannot be created or used, a still-running launcher is
+stopped with its tree (`taskkill /T`) and nothing else is signalled. On POSIX the launcher is not reaped until its
+stop is done, so its PID and process group ID stay reserved and the signals to its process group, also after it
+exited, cannot reach a stranger's group; processes that left the group are stopped too, but only while the
+launcher is still running (once it exited they lose their parent link). One of those processes that is still
+running after the wait gets SIGKILL, but only if its start time (from `/proc`, else `ps`) is still the one read
+when it was listed, so a reused PID is left alone; when the start time cannot be read, it gets no SIGKILL. A
+process group with a member still running after the wait gets SIGKILL too, whether or not the launcher has exited.
+Zombies of the group do not count as members when waiting, as long as the process table (`/proc` or `ps`) can be
+read. A launcher that something else already reaped gets no group signal, only a warning. Where Python has no
+`os.waitid` (macOS), the launcher's exit is seen with `ps`, which gives no exit code: the loop then keeps waiting
+for the server up to `ready_timeout`, also when the launcher failed. The server's output goes to
 `runs/escalation-server.log`. The setting is off unless named. Your command holds a local path, so put it in
 `config.local.yaml` next to `config.yaml`; git ignores that file and the loop loads it by itself when it exists.
-It is layered after `config.yaml` and before the `AGENT_LOOP_CONFIG` patch, so the automatic start works
-with an experiment patch too (a key in the patch wins over the same key in `config.local.yaml`). Setting the environment variable
-`AGENT_LOOP_NO_LOCAL_CONFIG=1` makes the loop skip the file; the test suite sets it, so no test starts your server. An eval
-report records `local_config: true` when the file was loaded, and nothing from it:
+It is layered after `config.yaml` and before the `AGENT_LOOP_CONFIG` patch, so the automatic start works with an
+experiment patch too (a key in the patch wins over the same key in `config.local.yaml`). Setting the environment
+variable `AGENT_LOOP_NO_LOCAL_CONFIG=1` makes the loop skip the file (only the value `1` counts); the test suite
+sets it, so no test starts your server. An eval report records `local_config: true` when the file was loaded, and
+nothing from it:
 
 ```yaml
 escalation_server:

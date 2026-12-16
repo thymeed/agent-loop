@@ -586,7 +586,9 @@ def test_unload_ollama_models_asks_ollama_to_drop_each_loaded_model():
     assert [m for m, _, _ in seen] == ["GET"], seen
 
     # Ollama is down: no error, nothing unloaded
-    with mock.patch.dict(os.environ, {"OLLAMA_HOST": "http://127.0.0.1:9"}):
+    def down(*args, **kwargs):
+        raise httpx.ConnectError("refused")
+    with mock.patch.dict(os.environ, {"OLLAMA_HOST": "http://127.0.0.1:9"}), mock.patch.object(httpx, "Client", down):
         assert config.unload_ollama_models() == []
 
     # an Ollama that is not on this machine is never asked
@@ -621,23 +623,25 @@ class _FakeModelServer:
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
-                owner.asked.append(self.path)
-                self.send_response(statuses.pop(0) if statuses else 200)
+                if owner.up:
+                    owner.asked.append(self.path)
+                self.send_response((statuses.pop(0) if statuses else 200) if owner.up else 503)
                 self.send_header("Content-Length", "0")
                 self.end_headers()
 
             def log_message(self, *args):
                 pass
 
+        self.up = False  # "down": it answers 503 and records nothing, so no test pays for a refused connection
         self._handler, self._threading, self._http = Handler, threading, http.server
-        self.httpd = None
+        self.httpd = http.server.HTTPServer(("127.0.0.1", self.port), Handler)
+        threading.Thread(target=self.httpd.serve_forever, args=(0.05,), daemon=True).start()
 
     def start(self):
-        if self.httpd is None:
-            self.httpd = self._http.HTTPServer(("127.0.0.1", self.port), self._handler)
-            self._threading.Thread(target=self.httpd.serve_forever, args=(0.05,), daemon=True).start()
+        self.up = True
 
     def close(self):
+        self.up = False
         if self.httpd is not None:
             self.httpd.shutdown()
             self.httpd.server_close()
@@ -651,7 +655,13 @@ def _escalation_server(fake, *, launcher, stops, **extra):
 
     def sleep(seconds):
         now[0] += seconds
-    return EscalationServer(launch=launcher, stop=stops.append, sleep=sleep, clock=lambda: now[0],
+    extra.setdefault("port_open", lambda url: False)  # no test pays for a real connection
+
+    def stop(proc):
+        stops.append(proc)
+        if fake is not None:
+            fake.up = False  # a stopped server stops answering, as the wait after the stop expects
+    return EscalationServer(launch=launcher, stop=stop, sleep=sleep, clock=lambda: now[0],
                             log_path=_SCRATCH / "escalation-server.log", **extra)
 
 
@@ -760,7 +770,7 @@ def test_escalation_server_is_started_again_when_it_died_and_stopped_when_the_pr
         return procs[-1]
     try:
         server = _escalation_server(fake, launcher=launcher, stops=[], register=registered.append,
-                                    answers=lambda url: fake.httpd is not None)  # a refused connection costs ~2 s on Windows
+                                    answers=lambda url: fake.up)  # a refused connection costs ~2 s on Windows
         spec = _SPEC.format(url=fake.url)
         server.ensure_up(spec, _SETTINGS)
         assert registered == [server.shutdown], registered  # the stop at process exit is set up when it starts it
@@ -1174,78 +1184,183 @@ def test_stop_tree_waits_until_every_process_of_the_server_has_exited():
 
     class Proc:
         pid = 10
+        returncode = None
 
-        def poll(self):
-            return None
-
-        def wait(self, timeout=None):
+        def poll(self):  # POSIX reaps with poll, last
             log.append("root gone")
 
     def sleep(seconds):
         now[0] += seconds
 
-    left = {"nt": [11, 12], "posix": [10]}  # the engine still runs a moment after the root is gone
-    def alive(pid):
-        log.append(("alive?", pid))
-        return pid in left["nt"] and now[0] < 1.0
+    def exit_code(proc, posix):  # the root exits once it was signalled; checking it never reaps
+        return 0 if "kill" in log else None
 
     def group_alive(pgid):
         log.append(("group?", pgid))
         return now[0] < 1.0
 
+    # every process helper is a fake on both paths: nothing here may list or signal a real process
+    fakes = dict(group_alive=group_alive,
+                 posix_descendants=lambda pid: [], pid_alive=lambda pid: False, kill=lambda *a: log.append("kill"),
+                 sleep=sleep, clock=lambda: now[0], exit_code=exit_code, warn=lambda m: log.append(("warn", m)))
+    # the group is still running a moment after the root is gone
+    log.clear(); now[0] = 0.0
     with mock.patch.object(server_mod.subprocess, "run", lambda *a, **k: log.append("kill")), \
             mock.patch.object(server_mod, "_signal_group", lambda *a: log.append("kill")):
-        server_mod.stop_tree(Proc(), descendants=lambda pid: [11, 12], alive=alive, group_alive=group_alive,
-                             sleep=sleep, clock=lambda: now[0])
-    assert log[:2] == ["kill", "root gone"], log
-    assert 1.0 <= now[0] < 2.0, now  # it waited for the tree, and stopped waiting once it had exited
-    checks = [e for e in log[2:] if isinstance(e, tuple)]
-    assert checks and checks[-1][0] in ("alive?", "group?"), log
+        server_mod.stop_tree(Proc(), posix=True, **fakes)
+    assert log[0] == "kill" and log.count("root gone") == 1, (log)
+    assert log[-1] == "root gone", log  # POSIX reaps last
+    assert 1.0 <= now[0] < 2.0, (now)  # it waited for the tree, and stopped waiting once it had exited
+    checks = [e for e in log[1:] if isinstance(e, tuple)]
+    assert checks and checks[-1][0] in ("group?",) and not any(e[0] == "warn" for e in checks), (log)
 
     log.clear(); now[0] = 0.0  # a tree that never exits: the wait ends at EXIT_WAIT, it does not hang
     with mock.patch.object(server_mod.subprocess, "run", lambda *a, **k: log.append("kill")), \
             mock.patch.object(server_mod, "_signal_group", lambda *a: log.append("kill")):
-        server_mod.stop_tree(Proc(), descendants=lambda pid: [11], alive=lambda pid: True,
-                             group_alive=lambda pgid: True, sleep=sleep, clock=lambda: now[0])
-    assert server_mod.EXIT_WAIT <= now[0] < server_mod.EXIT_WAIT + 1, now
+        server_mod.stop_tree(Proc(), posix=True, **dict(fakes, group_alive=lambda pgid: True))
+    assert server_mod.EXIT_WAIT + 10 <= now[0] < server_mod.EXIT_WAIT + 11, (now)  # 10 s more after SIGKILL
 
 
-def test_stop_tree_never_raises_from_its_wait_and_says_when_it_cannot_list_the_tree():
+class _FakeJobs:
+    """Stands in for server._JOBS: `counts` are the answers of successive active-process queries."""
+
+    def __init__(self, counts=(0,), terminated=True, handle=77):
+        self.counts, self.terminated, self.handle, self.log = list(counts), terminated, handle, []
+
+    def create(self, proc):
+        self.log.append(("create", proc.pid))
+        return self.handle
+
+    def terminate(self, job):
+        self.log.append(("terminate", job))
+        return self.terminated
+
+    def active(self, job):
+        self.log.append(("active", job))
+        return self.counts.pop(0) if len(self.counts) > 1 else self.counts[0]
+
+    def close(self, job):
+        self.log.append(("close", job))
+
+
+def _stop_windows(jobs, code, job=77):
+    """Stop a fake launcher (exit code `code`) on Windows twice; returns what was run, waited for and warned."""
     from agent_loop import server as server_mod
-    warnings, now = [], [0.0]
+    now, ran, waited, warnings = [0.0], [], [], []
 
     class Proc:
         pid = 10
 
         def poll(self):
-            return None
+            return code
 
         def wait(self, timeout=None):
-            pass
+            waited.append(timeout)
 
-    def sleep(seconds):
-        now[0] += seconds
+    proc = Proc()
+    proc.job = job
 
-    failed = subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="")
-    for name, outcome in [("hung", subprocess.TimeoutExpired("tool", 5)),
-                          ("missing", FileNotFoundError("tool")),
-                          ("failed", failed)]:
-        def run(*args, _outcome=outcome, **kwargs):
-            if isinstance(_outcome, BaseException):
-                raise _outcome
-            return _outcome
-        with mock.patch.object(server_mod.subprocess, "run", run):
-            assert server_mod._windows_descendants(10) is None, name  # a failed query is None, not an empty tree
-            if name != "failed":  # tasklist exits 0 when no process matches, so only errors are failures
-                assert server_mod._windows_alive(11) is False, name  # treated as gone, no error
+    def stop():
+        server_mod.stop_tree(proc, posix=False, jobs=jobs, warn=warnings.append,
+                             sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0])
+    with mock.patch.object(server_mod.subprocess, "run", lambda argv, **k: ran.append(argv)):
+        stop()
+        first = (list(ran), len(jobs.log), len(waited), len(warnings))
+        stop()  # a second stop is harmless
+    assert (ran, len(jobs.log), len(waited), len(warnings)) == first, (ran, jobs.log, waited, warnings)
+    return ran, waited, warnings, now[0]
 
-    with mock.patch.object(server_mod.subprocess, "run", lambda *a, **k: None), \
-            mock.patch.object(server_mod, "_signal_group", lambda *a: None), \
-            mock.patch.object(server_mod.os, "name", "nt"):
-        server_mod.stop_tree(Proc(), descendants=lambda pid: None, alive=lambda pid: True,
-                             sleep=sleep, clock=lambda: now[0], warn=warnings.append)
-    assert len(warnings) == 1 and "could not list" in warnings[0], warnings
-    assert now[0] == 0.0, now  # nothing to wait for beyond the first process
+
+def test_stop_tree_on_windows_terminates_the_job_and_waits_until_it_is_empty():
+    for code in (None, 0, 1):  # running, exited, failed: the job holds what the launcher started either way
+        jobs = _FakeJobs(counts=(2, 1, 0))
+        ran, waited, warnings, now = _stop_windows(jobs, code)
+        assert jobs.log == [("terminate", 77), *[("active", 77)] * 3, ("close", 77)], (code, jobs.log)
+        assert ran == [] and warnings == [] and len(waited) == (code is None), (code, ran, warnings, waited)
+        assert 0 < now < 1, (code, now)
+
+
+def test_stop_tree_on_windows_bounds_the_wait_for_the_job_and_still_closes_it():
+    from agent_loop import server as server_mod
+    for name, counts, warned, low, high in [("empty at once", (0,), None, 0, 0),
+                                            ("never empty", (1,), "still running", server_mod.EXIT_WAIT,
+                                             server_mod.EXIT_WAIT + 1),
+                                            ("query fails", (None,), "could not count", 0, 0)]:
+        jobs = _FakeJobs(counts=counts)
+        ran, _, warnings, now = _stop_windows(jobs, 0)
+        assert jobs.log[-1] == ("close", 77) and ran == [], (name, jobs.log[-3:], ran)
+        assert low <= now <= high, (name, now)
+        assert (warnings == []) if warned is None else (len(warnings) == 1 and warned in warnings[0]), (name, warnings)
+
+
+def test_stop_tree_on_windows_without_a_usable_job_stops_only_a_running_launcher_with_its_tree():
+    for name, job, code, expected in [("no job, running", None, None, [["taskkill", "/F", "/T", "/PID", "10"]]),
+                                      ("no job, exited", None, 0, []),
+                                      ("terminate fails, running", 77, None, [["taskkill", "/F", "/T", "/PID", "10"]]),
+                                      ("terminate fails, exited", 77, 1, [])]:
+        jobs = _FakeJobs(terminated=False)
+        ran, _, warnings, now = _stop_windows(jobs, code, job=job)
+        assert ran == expected and len(warnings) == 1 and now == 0.0, (name, ran, warnings, now)
+        assert jobs.log == ([] if job is None else [("terminate", 77), ("close", 77)]), (name, jobs.log)
+
+
+def test_launch_on_windows_puts_the_launcher_in_a_job_and_warns_when_it_cannot():
+    from agent_loop import server as server_mod
+
+    class Proc:
+        pid = 10
+
+    for handle, warned in [(77, 0), (None, 1)]:
+        jobs, warnings = _FakeJobs(handle=handle), []
+        with mock.patch.object(server_mod.subprocess, "Popen", lambda *a, **k: Proc()), \
+                mock.patch.object(server_mod.subprocess, "CREATE_NEW_PROCESS_GROUP", 512, create=True), \
+                mock.patch.object(server_mod, "_warn", warnings.append), \
+                mock.patch.object(server_mod.os, "name", "nt"):
+            proc = server_mod.launch(["x"], _SCRATCH / "fake-launch.log", jobs=jobs)
+        assert proc.job == handle and jobs.log == [("create", 10)] and len(warnings) == warned, (handle, warnings)
+
+
+def test_the_job_calls_report_failure_instead_of_raising():
+    from agent_loop import server as server_mod
+
+    class Proc:
+        _handle = 5
+
+    def boom(*args):
+        raise OSError("boom")
+
+    def dll(**overrides):
+        closed = []
+
+        def query(job, info_class, info, size, returned):
+            info._obj.ActiveProcesses = 3
+            return 1
+        calls = dict(CreateJobObjectW=lambda *a: 77, AssignProcessToJobObject=lambda *a: 1,
+                     TerminateJobObject=lambda *a: 1, QueryInformationJobObject=query,
+                     CloseHandle=lambda job: closed.append(job) or 1)
+        fake = SimpleNamespace(**{**calls, **overrides})
+        return server_mod._WinJobs(lambda: fake), closed
+
+    for name, overrides, proc, handle, closed_after in [
+            ("works", {}, Proc(), 77, []),
+            ("create fails", {"CreateJobObjectW": lambda *a: None}, Proc(), None, []),
+            ("assign fails", {"AssignProcessToJobObject": lambda *a: 0}, Proc(), None, [77]),
+            ("assign raises", {"AssignProcessToJobObject": boom}, Proc(), None, [77]),
+            ("no process handle", {}, object(), None, [77])]:
+        jobs, closed = dll(**overrides)
+        assert jobs.create(proc) == handle and closed == closed_after, (name, closed)
+
+    jobs, closed = dll()
+    assert jobs.terminate(77) is True and jobs.active(77) == 3
+    jobs.close(77)
+    assert closed == [77], closed
+    for bad in (lambda *a: 0, boom):
+        jobs, _ = dll(TerminateJobObject=bad, QueryInformationJobObject=bad, CloseHandle=bad)
+        assert jobs.terminate(77) is False and jobs.active(77) is None
+        jobs.close(77)
+    unloadable = server_mod._WinJobs(boom)
+    assert unloadable.create(Proc()) is None and unloadable.terminate(77) is False and unloadable.active(77) is None
+    unloadable.close(77)
 
 
 def test_stopping_the_server_never_raises_when_the_kill_or_the_warning_fails():
@@ -1259,12 +1374,13 @@ def test_stopping_the_server_never_raises_when_the_kill_or_the_warning_fails():
             return None
 
         def wait(self, timeout=None):
-            pass
+            raise subprocess.TimeoutExpired("x", timeout)
 
-    def no_taskkill(*args, **kwargs):
-        raise FileNotFoundError("taskkill")
-    with mock.patch.object(server_mod.subprocess, "run", no_taskkill), mock.patch.object(server_mod.os, "name", "nt"):
-        server_mod.stop_tree(Proc(), descendants=lambda pid: [], alive=lambda pid: False)
+    for failure in (FileNotFoundError("taskkill"), subprocess.TimeoutExpired("taskkill", 30)):
+        def no_taskkill(*args, _failure=failure, **kwargs):
+            raise _failure
+        with mock.patch.object(server_mod.subprocess, "run", no_taskkill):
+            server_mod.stop_tree(Proc(), posix=False, jobs=_FakeJobs(), warn=lambda m: None)
 
     def denied(pid, sig):
         raise PermissionError("not ours")
@@ -1275,6 +1391,543 @@ def test_stopping_the_server_never_raises_when_the_kill_or_the_warning_fails():
     closed.close()
     with mock.patch.object(server_mod.sys, "stderr", closed):
         server_mod._warn("could not list the processes")
+
+
+class _ExitedRoot:
+    pid = 10
+
+    def __init__(self, code):
+        self.code = code
+
+    def poll(self):
+        return self.code
+
+    def wait(self, timeout=None):
+        raise AssertionError("an exited launcher is not waited for")
+
+
+def test_stop_tree_stops_what_a_launcher_left_behind_on_posix_after_it_exited():
+    from agent_loop import server as server_mod
+    for code in (0, 1):
+        now, signals = [0.0], []
+        with mock.patch.object(server_mod, "_signal_group", lambda proc, sig: signals.append((proc.pid, sig))):
+            server_mod.stop_tree(_ExitedRoot(code), posix=True, exit_code=lambda p, posix: p.poll(),
+                                 group_alive=lambda pgid: now[0] < 0.5,
+                                 sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0])
+        assert signals and signals[0] == (10, server_mod.signal.SIGTERM), (code, signals)
+        assert now[0] >= 0.5, now
+
+
+def test_stop_tree_stops_and_waits_for_a_posix_child_that_left_the_process_group():
+    from agent_loop import server as server_mod
+    now, sent, warnings = [0.0], [], []
+
+    class Root:
+        pid = 10
+        code = None
+
+        def poll(self):
+            return self.code
+
+    def group_signal(proc, sig):
+        sent.append(("group", sig))
+        proc.code = 0  # the launcher exits on SIGTERM
+    with mock.patch.object(server_mod, "_signal_group", group_signal):
+        server_mod.stop_tree(Root(), posix=True, exit_code=lambda p, posix: p.poll(),
+                             posix_descendants=lambda pid: [11, 12], start_time=lambda pid: "1",
+                             kill=lambda pid, sig: sent.append((pid, sig)),
+                             pid_alive=lambda pid: pid == 11 and now[0] < 0.75,  # still there for 3 ticks
+                             group_alive=lambda pgid: False, warn=warnings.append,
+                             sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0])
+    term = server_mod.signal.SIGTERM
+    assert (11, term) in sent and (12, term) in sent and not warnings, (sent, warnings)
+    assert now[0] >= 0.75, now  # it waited for the child outside the group
+
+    now[0] = 0.0; warnings.clear()  # the listing fails: say so, fall back to the group
+    with mock.patch.object(server_mod, "_signal_group", group_signal):
+        server_mod.stop_tree(Root(), posix=True, exit_code=lambda p, posix: p.poll(),
+                             posix_descendants=lambda pid: None, kill=lambda p, s: 1 / 0,
+                             group_alive=lambda pgid: False, warn=warnings.append,
+                             sleep=lambda s: None, clock=lambda: now[0])
+    assert len(warnings) == 1 and "could not list" in warnings[0], warnings
+
+
+def test_a_launcher_that_exits_with_an_error_is_stopped_for_what_it_left_behind_before_the_error():
+    from agent_loop.server import InfrastructureError
+    fake = _FakeModelServer(statuses=[503])
+    stops = []
+    server = _escalation_server(fake, launcher=lambda a, p: _FakeProc(code=1), stops=stops)
+    try:
+        server.ensure_up(_SPEC.format(url=fake.url), _SETTINGS)
+        raise AssertionError("a launcher that failed was accepted")
+    except InfrastructureError as exc:
+        assert "exited with code 1" in str(exc), exc
+    finally:
+        fake.close()
+    assert len(stops) == 1 and server.proc is None, (stops, server.proc)
+
+
+def test_escalation_server_stops_what_an_exited_launcher_left_before_it_starts_again():
+    fake = _FakeModelServer()
+    stops, procs = [], []
+
+    def launcher(argv, log_path):
+        procs.append(_FakeProc(code=0 if len(procs) == 0 else None))
+        fake.start()
+        return procs[-1]
+    try:
+        server = _escalation_server(fake, launcher=launcher, stops=stops)
+        server.ensure_up(_SPEC.format(url=fake.url), _SETTINGS)
+        fake.up = False  # the server went down while the launcher had exited with code 0
+        server.ensure_up(_SPEC.format(url=fake.url), _SETTINGS)
+    finally:
+        fake.close()
+    assert len(procs) == 2 and stops == [procs[0]], (procs, stops)  # the old launcher's tree was stopped first
+
+
+def test_escalation_server_waits_until_the_server_stops_answering_after_it_stopped_it():
+    from agent_loop import server as server_mod
+    now, polls, warned = [0.0], [], []
+    answers = iter([True, True, False])
+    server = server_mod.EscalationServer(launch=None, stop=lambda proc: polls.append("stop"),
+                                         answers=lambda url: polls.append("ask") or next(answers), port_open=lambda url: True,
+                                         sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0])
+    server.proc, server._base_url = _FakeProc(), "http://127.0.0.1:1/v1"
+    server.shutdown()
+    assert polls == ["stop", "ask", "ask", "ask"], polls  # asked until it stopped answering, then no more
+    # a server that never goes quiet: the wait ends at EXIT_WAIT and says so
+    now[0], polls[:] = 0.0, []
+    server = server_mod.EscalationServer(launch=None, stop=lambda proc: None, answers=lambda url: True, port_open=lambda url: True,
+                                         sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0])
+    server.proc, server._base_url = _FakeProc(), "http://127.0.0.1:1/v1"
+    with mock.patch.object(server_mod, "_warn", warned.append):
+        server.shutdown()
+    assert server_mod.EXIT_WAIT <= now[0] < server_mod.EXIT_WAIT + 1 and len(warned) == 1, (now, warned)
+
+
+def test_escalation_server_does_not_launch_onto_a_port_something_else_listens_on():
+    from agent_loop.server import InfrastructureError
+    fake, launched = _FakeModelServer(), []  # answers 503: not up, as far as the loop can tell
+    spec = _SPEC.format(url=fake.url)
+    try:
+        server = _escalation_server(fake, launcher=lambda a, p: launched.append(a), stops=[],
+                                    port_open=lambda url: True)
+        server.ensure_up(spec, _SETTINGS)
+        raise AssertionError("a busy port was launched onto")
+    except InfrastructureError as exc:
+        assert fake.url in str(exc) and "already listening" in str(exc), exc
+    finally:
+        fake.close()
+    assert launched == [], launched
+
+
+def test_stop_tree_sends_sigkill_only_to_descendants_that_are_still_there_after_sigterm_timed_out():
+    from agent_loop import server as server_mod
+    sent, lists, now = [], [[11, 12], [11]], [0.0]  # 12 exited while we waited, its PID may be a stranger's by now
+
+    class Root:
+        pid = 10
+
+        def poll(self):
+            return None  # SIGTERM does not stop it: the wait runs out
+
+    def listing(pid):
+        return lists.pop(0)
+    with mock.patch.object(server_mod, "_signal_group", lambda proc, sig: sent.append(("group", sig))):
+        server_mod.stop_tree(Root(), posix=True, exit_code=lambda p, posix: p.poll(),
+                             posix_descendants=listing, kill=lambda p, sig: sent.append((p, sig)), start_time=lambda pid: "1",
+                             pid_alive=lambda pid: False, group_alive=lambda pgid: False,
+                             sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0])
+    assert (11, server_mod._SIGKILL) in sent and (12, server_mod._SIGKILL) not in sent, sent
+    assert (12, server_mod.signal.SIGTERM) in sent, sent  # the first listing was used for SIGTERM
+
+    # the second listing fails: only the group gets SIGKILL, never the old list, and nothing raises
+    sent.clear(); lists[:] = [[11, 12], None]; now[0] = 0.0
+    with mock.patch.object(server_mod, "_signal_group", lambda proc, sig: sent.append(("group", sig))):
+        server_mod.stop_tree(Root(), posix=True, exit_code=lambda p, posix: p.poll(),
+                             posix_descendants=listing, kill=lambda p, sig: sent.append((p, sig)), start_time=lambda pid: "1",
+                             pid_alive=lambda pid: False, group_alive=lambda pgid: False,
+                             sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0])
+    assert ("group", server_mod._SIGKILL) in sent, sent
+    assert not [e for e in sent if e[0] != "group" and e[1] == server_mod._SIGKILL], sent
+
+
+def test_stop_tree_sends_sigkill_to_a_surviving_descendant_only_when_its_start_time_still_matches():
+    from agent_loop import server as server_mod
+    for name, at_walk, later, alive, killed in [("same process", "100", "100", True, True),
+                                                ("PID reused", "100", "200", True, False),
+                                                ("unreadable at the walk", None, None, True, False),
+                                                ("readable only later", None, "100", True, False),
+                                                ("unreadable later", "100", None, True, False),
+                                                ("gone", "100", None, False, False)]:
+        for root_exits in (True, False):
+            now, sent, reads = [0.0], [], []
+            proc = _UnreapedProc()
+
+            def start_time(pid):
+                reads.append(pid)
+                return at_walk if len(reads) == 1 else later
+            with mock.patch.object(server_mod, "_signal_group", lambda p, sig: None):
+                server_mod.stop_tree(proc, posix=True, posix_descendants=lambda pid: [11], start_time=start_time,
+                                     exit_code=lambda p, posix: 0 if root_exits and now[0] > 0 else None,
+                                     kill=lambda p, sig: sent.append((sig, now[0], "reap" in proc.log)),
+                                     pid_alive=lambda pid: alive and not any(s == server_mod._SIGKILL
+                                                                             for s, _, _ in sent),
+                                     group_alive=lambda pgid: False,
+                                     sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0])
+            kills = [(t, reaped) for sig, t, reaped in sent if sig == server_mod._SIGKILL]
+            assert len(kills) == int(killed), (name, root_exits, sent)
+            assert alive or not root_exits or now[0] < 1, (name, now)  # nothing left: no wait
+            assert all(t >= 30 and not reaped for t, reaped in kills), (name, root_exits, kills)  # after the grace
+            assert sent[0][0] == server_mod.signal.SIGTERM and proc.log == ["reap"], (name, sent, proc.log)
+
+
+def test_stop_tree_waits_a_bounded_time_for_a_posix_descendant_after_sigkill():
+    from agent_loop import server as server_mod
+    for name, dies_after, low, high in [("dies a moment after SIGKILL", 2.0, 1.9, 3.0),
+                                        ("never dies", None, 9.9, 11.0)]:
+        now, killed_at, reaped_at = [0.0], [], []
+
+        class Root(_UnreapedProc):
+            def poll(self):
+                reaped_at.append(now[0])
+
+        def kill(pid, sig):
+            if sig == server_mod._SIGKILL:
+                killed_at.append((pid, now[0]))
+
+        def alive(pid):
+            return not (killed_at and dies_after is not None and now[0] >= killed_at[0][1] + dies_after)
+        with mock.patch.object(server_mod, "_signal_group", lambda p, sig: None):
+            server_mod.stop_tree(Root(), posix=True, posix_descendants=lambda pid: [11, 12],
+                                 start_time=lambda pid: "100", kill=kill, pid_alive=alive,
+                                 exit_code=lambda p, posix: 0 if now[0] > 0 else None, group_alive=lambda pgid: False,
+                                 sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0])
+        assert [p for p, _ in killed_at] == [11, 12], (name, killed_at)
+        assert low <= reaped_at[-1] - killed_at[0][1] < high, (name, killed_at, reaped_at)  # reaped last
+
+
+def test_the_posix_start_time_is_read_from_proc_or_ps_and_is_none_when_unreadable():
+    from agent_loop import server as server_mod
+    with tempfile.TemporaryDirectory() as tmp:
+        root = pathlib.Path(tmp)
+        for rel, text in [("proc/self/stat", ""), ("proc/11/stat", "11 (a ) b) S " + " ".join(map(str, range(4, 30)))),
+                          ("proc/12/stat", "12 (short) S 1 2")]:
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / rel).write_text(text)
+        fake_path = lambda *p: root.joinpath(*(part.lstrip("/") for part in p))
+        with mock.patch.object(server_mod, "Path", fake_path):
+            for pid, expected in [(11, "22"), (12, None), (13, None)]:
+                assert server_mod._posix_start_time(pid) == expected, pid
+    no_proc = lambda *p: pathlib.Path("/no-such-proc-dir/self/stat")
+    for name, code, out, expected in [("read", 0, "Mon Jan  5 10:00:00 2026\n", "Mon Jan  5 10:00:00 2026"),
+                                      ("no such PID", 1, "", None), ("failed with output", 1, "x\n", None),
+                                      ("empty", 0, "\n", None), ("ps cannot run", OSError("no ps"), "", None),
+                                      ("ps times out", subprocess.TimeoutExpired("ps", 30), "", None)]:
+        def run(argv, **kwargs):
+            assert argv == ["ps", "-o", "lstart=", "-p", "11"] and kwargs["timeout"], (argv, kwargs)
+            if isinstance(code, Exception):
+                raise code
+            return subprocess.CompletedProcess(argv, code, stdout=out, stderr="")
+        with mock.patch.object(server_mod, "Path", no_proc), mock.patch.object(server_mod.subprocess, "run", run):
+            assert server_mod._posix_start_time(11) == expected, name
+
+
+def _macos_os():  # a POSIX `os` without waitid; the tests fake _pid_alive too, so nothing is signalled
+    return SimpleNamespace(name="posix")
+
+
+def test_without_waitid_a_posix_exit_is_seen_without_reaping_the_launcher():
+    from agent_loop import server as server_mod
+    for name, out, alive, expected, reaps in [
+            ("zombie", "Z\n", True, "unknown", []),
+            ("zombie with flags", " Z+\n", True, "unknown", []),
+            ("running", "S\n", True, None, []),
+            ("ps cannot run", OSError("no ps"), True, None, []),
+            ("ps times out", subprocess.TimeoutExpired("ps", 30), True, None, []),
+            ("ps says nothing, PID still there", "", True, None, []),
+            ("reaped by someone else", "", False, "unknown", ["reap"])]:
+        def run(argv, **kwargs):
+            assert argv == ["ps", "-o", "stat=", "-p", "10"] and kwargs["timeout"], (argv, kwargs)
+            if isinstance(out, Exception):
+                raise out
+            return subprocess.CompletedProcess(argv, 0 if out else 1, stdout=out, stderr="")
+        proc = _UnreapedProc()
+        with mock.patch.object(server_mod, "os", _macos_os()), mock.patch.object(server_mod.subprocess, "run", run), \
+                mock.patch.object(server_mod, "_pid_alive", lambda pid: alive):
+            assert server_mod._exit_code(proc, True) == expected, name
+        assert proc.log == reaps, (name, proc.log)
+
+
+def test_without_waitid_a_posix_launcher_is_stopped_and_reaped_last():
+    from agent_loop import server as server_mod
+    term = server_mod.signal.SIGTERM
+    for name, before, after, log, warned in [("already a zombie", "Z\n", "Z\n", [term, "reap"], 0),
+                                             ("exits on SIGTERM", "S\n", "Z\n", [term, "reap"], 0),
+                                             ("reaped by someone else", "", "", ["reap"], 1)]:
+        proc, warnings, now = _UnreapedProc(), [], [0.0]
+
+        def run(argv, **kwargs):
+            out = after if term in proc.log else before
+            return subprocess.CompletedProcess(argv, 0 if out else 1, stdout=out, stderr="")
+        with mock.patch.object(server_mod, "os", _macos_os()), mock.patch.object(server_mod.subprocess, "run", run), \
+                mock.patch.object(server_mod, "_pid_alive", lambda pid: bool(before)), \
+                mock.patch.object(server_mod, "_signal_group", lambda p, sig: proc.log.append(sig)):
+            server_mod.stop_tree(proc, posix=True, posix_descendants=lambda pid: [], group_alive=lambda pgid: False,
+                                 warn=warnings.append, sleep=lambda s: now.__setitem__(0, now[0] + s),
+                                 clock=lambda: now[0])
+        assert proc.log == log and len(warnings) == warned, (name, proc.log, warnings)
+
+
+def test_an_unknown_launcher_exit_code_is_not_reported_as_an_error_code():
+    from agent_loop import server as server_mod
+    for name, statuses, error in [("the server comes up", [503, 200], None),
+                                  ("it never answers", [503] * 100, "did not answer within")]:
+        fake, stops, raised = _FakeModelServer(statuses=statuses), [], ""
+        server = _escalation_server(fake, launcher=lambda a, p: _FakeProc(), stops=stops)
+        fake.start()
+        try:
+            with mock.patch.object(server_mod, "_exit_code", lambda proc: "unknown"):
+                server.ensure_up(_SPEC.format(url=fake.url), {"start": ["x"], "ready_timeout": 5})
+        except server_mod.InfrastructureError as exc:
+            raised = str(exc)
+        finally:
+            fake.close()
+        if error is None:
+            assert raised == "" and stops == [], (name, raised, stops)
+        else:
+            assert error in raised and "code" not in raised and "unknown" not in raised, (name, raised)
+            assert len(stops) == 1, (name, stops)
+
+
+def test_a_posix_exit_code_from_waitid_is_negative_for_a_signal():
+    from agent_loop import server as server_mod
+    exited, killed, dumped = 1, 2, 3
+    for name, info, expected in [("exited cleanly", (exited, 0), 0), ("exited", (exited, 3), 3),
+                                 ("killed", (killed, 9), -9), ("dumped", (dumped, 11), -11), ("running", None, None)]:
+        result = info and SimpleNamespace(si_code=info[0], si_status=info[1])
+        fake_os = SimpleNamespace(name="posix", waitid=lambda *a: result, P_PID=1, WEXITED=4, WNOHANG=1,
+                                  WNOWAIT=8, CLD_KILLED=killed, CLD_DUMPED=dumped)
+        with mock.patch.object(server_mod, "os", fake_os):
+            assert server_mod._exit_code(_UnreapedProc(), True) == expected, name
+
+
+def test_escalation_server_skips_the_answer_check_when_nothing_listens_after_the_stop():
+    from agent_loop import server as server_mod
+    asked, now = [], [0.0]
+    server = server_mod.EscalationServer(launch=None, stop=lambda proc: None, answers=lambda url: asked.append(url) or True,
+                                         port_open=lambda url: False,
+                                         sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0])
+    server.proc, server._base_url = _FakeProc(), "http://127.0.0.1:1/v1"
+    server.shutdown()
+    assert asked == [], asked  # nothing listens: no HTTP request, so no refused connection
+
+
+_POSIX_TABLE_ROWS = {
+    "chain": ("1 0\n100 1\n200 100\n300 200\n400 1\n", 100, [200, 300]),
+    "siblings": ("1 0\n100 1\n200 100\n300 100\n400 1\n", 100, [200, 300]),
+    "unrelated": ("1 0\n100 1\n400 1\n500 400\n", 100, []),
+    "empty": ("", 100, []),
+}
+
+
+def _fake_ps(text):
+    from agent_loop import server as server_mod
+    return (mock.patch.object(server_mod, "Path", lambda p: pathlib.Path("/no-such-proc-dir/self/stat")),
+            mock.patch.object(server_mod.subprocess, "run",
+                              lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout=text, stderr="")))
+
+
+def test_the_real_posix_descendant_walk_follows_a_fake_process_table():
+    from agent_loop import server as server_mod
+    for name, (text, pid, expected) in _POSIX_TABLE_ROWS.items():
+        patch_path, patch_run = _fake_ps(text)
+        with patch_path, patch_run:
+            assert sorted(server_mod._posix_descendants(pid)) == expected, name
+
+
+def test_the_group_check_ignores_a_zombie_leader_and_counts_a_live_member():
+    from agent_loop import server as server_mod
+    for name, text, expected in [("only the zombie leader", "10 10 Z\n20 1 S\n", False),
+                                 ("a live member", "10 10 Z\n11 10 S\n", True),
+                                 ("no member", "20 1 S\n", False)]:
+        patch_path, patch_run = _fake_ps(text)
+        with patch_path, patch_run:
+            assert server_mod._group_alive(10) is expected, name
+
+
+def test_a_posix_group_that_ignores_sigterm_gets_sigkill_after_the_launcher_exited():
+    from agent_loop import server as server_mod
+    term, kill = server_mod.signal.SIGTERM, server_mod._SIGKILL
+    for name, dies_on, expected in [("goes on SIGTERM", term, [term]), ("ignores SIGTERM", kill, [term, kill])]:
+        now, signals = [0.0], []
+        with mock.patch.object(server_mod, "_signal_group", lambda proc, sig: signals.append(sig)):
+            server_mod.stop_tree(_ExitedRoot(0), posix=True, exit_code=lambda p, posix: p.poll(),
+                                 group_alive=lambda pgid: dies_on not in signals,
+                                 sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0])
+        assert signals == expected, (name, signals)
+
+
+class _UnreapedProc:
+    """A launcher that has exited but is not reaped: only poll() reaps it."""
+    pid = 10
+
+    def __init__(self, reaped=False):
+        self.log = []
+        self.returncode = 0 if reaped else None
+
+    def poll(self):
+        self.log.append("reap")
+        self.returncode = 0
+        return 0
+
+
+def test_a_posix_launcher_is_signalled_while_unreaped_and_reaped_only_after_the_stop():
+    from agent_loop import server as server_mod
+    proc = _UnreapedProc()
+    log, members = proc.log, [True]
+
+    def exit_code(p, posix):
+        log.append("exit check")
+        return 0
+
+    def group_alive(pgid):
+        log.append("group check")
+        return members[0]
+
+    def group_signal(p, sig):
+        log.append(("killpg", sig))
+        members[0] = False
+    with mock.patch.object(server_mod, "_signal_group", group_signal):
+        server_mod.stop_tree(proc, posix=True, exit_code=exit_code, group_alive=group_alive,
+                             sleep=lambda s: None, clock=lambda: 0.0)
+    assert ("killpg", server_mod.signal.SIGTERM) in log and log[-1] == "reap" and log.count("reap") == 1, log
+    assert log.index(("killpg", server_mod.signal.SIGTERM)) < log.index("reap"), log
+
+
+def test_a_posix_launcher_that_was_already_reaped_gets_no_group_signal_only_a_warning():
+    from agent_loop import server as server_mod
+    sent, warnings = [], []
+    with mock.patch.object(server_mod, "_signal_group", lambda p, sig: sent.append(sig)):
+        server_mod.stop_tree(_UnreapedProc(reaped=True), posix=True, warn=warnings.append,
+                             sleep=lambda s: None, clock=lambda: 0.0)
+    assert sent == [] and len(warnings) == 1 and "already reaped" in warnings[0], (sent, warnings)
+
+
+def test_sigkill_to_the_group_goes_out_while_the_launcher_is_still_unreaped():
+    from agent_loop import server as server_mod
+    proc, now, sent = _UnreapedProc(), [0.0], []
+
+    def group_signal(p, sig):
+        sent.append((sig, "reap" in proc.log))
+    with mock.patch.object(server_mod, "_signal_group", group_signal):
+        server_mod.stop_tree(proc, posix=True, exit_code=lambda p, posix: None, posix_descendants=lambda pid: [],
+                             group_alive=lambda pgid: False, pid_alive=lambda pid: False,
+                             sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0])
+    assert [s for s, _ in sent] == [server_mod.signal.SIGTERM, server_mod._SIGKILL], sent
+    assert not any(reaped for _, reaped in sent) and proc.log == ["reap"], (sent, proc.log)
+
+
+def test_escalation_server_waits_until_silent_after_stopping_an_exited_launcher_before_it_starts_again():
+    from agent_loop import server as server_mod
+    events = []
+    answers = iter([False, True, True])  # down; still answering after the stop; then up after the launch
+    ports = iter([True, False, False])
+    server = server_mod.EscalationServer(
+        launch=lambda argv, log: events.append("launch") or _FakeProc(), stop=lambda p: events.append("stop"),
+        answers=lambda url: events.append("answers") or next(answers),
+        port_open=lambda url: events.append("port") or next(ports),
+        sleep=lambda s: None, clock=lambda: 0.0, register=lambda f: None)
+    server.proc = _FakeProc(code=0)
+    server.ensure_up(_SPEC.format(url="http://127.0.0.1:1/v1"), {"start": ["x"], "ready_timeout": 5})
+    assert events.index("stop") < events.index("port") < events.index("launch"), events
+    assert events[events.index("stop") + 1:events.index("launch")][:3] == ["port", "answers", "port"], events
+
+
+def test_the_real_posix_launcher_that_exits_leaving_a_child_is_stopped_and_reaped_after():
+    if os.name == "nt":
+        return
+    from agent_loop import server as server_mod
+    code = ("import subprocess, sys\n"
+            "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            "print(c.pid, flush=True)\n")  # the launcher exits; the child stays in its process group
+    proc = server_mod.launch([sys.executable, "-c", code], _SCRATCH / "real-posix-leftover.log")
+    end = time.monotonic() + 20  # only ends the loop
+    while server_mod._exit_code(proc) is None and time.monotonic() < end:
+        time.sleep(0.05)
+    code = 0 if hasattr(os, "waitid") else "unknown"  # without waitid (macOS) the code cannot be read unreaped
+    assert proc.returncode is None and server_mod._exit_code(proc) == code, proc.returncode  # exited, not reaped
+    child = int((_SCRATCH / "real-posix-leftover.log").read_text().split()[-1])
+    assert server_mod._pid_alive(child)
+    server_mod.stop_tree(proc)
+    assert proc.returncode == 0, proc.returncode  # reaped after the stop
+    assert not server_mod._pid_alive(child) and not server_mod._group_alive(proc.pid)
+
+
+def test_the_real_windows_job_stops_the_child_an_exited_launcher_left():
+    if os.name != "nt":
+        return
+    import ctypes
+    from ctypes import wintypes
+    from agent_loop import server as server_mod
+    log, go = _SCRATCH / "real-job.log", _SCRATCH / "real-job.go"
+    log.unlink(missing_ok=True)
+    go.unlink(missing_ok=True)
+    # the launcher starts its child only after `go`, so never before the job assignment; then it exits
+    code = ("import os, subprocess, sys, time\n"
+            "end = time.monotonic() + 30\n"
+            "while not os.path.exists(sys.argv[1]) and time.monotonic() < end:\n"
+            "    time.sleep(0.05)\n"
+            "c = subprocess.Popen([sys._base_executable, '-c', 'import time; time.sleep(60)'])\n"
+            "print(c.pid, flush=True)\n")
+    kernel32 = ctypes.WinDLL("kernel32")
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    # the base interpreter, not a venv stub, which could start the real one before the assignment
+    proc = server_mod.launch([sys._base_executable, "-c", code, str(go)], log)
+    child = None
+    try:
+        go.write_text("go")
+        proc.wait(timeout=30)
+        pid = int(log.read_text().split()[-1])
+        child = kernel32.OpenProcess(0x100001, False, pid)  # SYNCHRONIZE | TERMINATE; a handle cannot be reused
+        assert child and kernel32.WaitForSingleObject(child, 0) == 0x102, pid  # still running
+        server_mod.stop_tree(proc)
+        assert kernel32.WaitForSingleObject(child, 10000) == 0, pid  # gone
+    finally:
+        server_mod.stop_tree(proc)
+        if child:
+            kernel32.TerminateProcess(child, 1)  # does nothing to one that has exited
+            kernel32.CloseHandle(child)
+
+
+def test_the_real_posix_process_helpers_see_and_signal_a_real_child():
+    if os.name == "nt":
+        return
+    from agent_loop import server as server_mod
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        assert child.pid in server_mod._posix_descendants(os.getpid())
+        assert server_mod._pid_alive(child.pid)
+    finally:
+        child.kill()
+        child.wait()
+    assert not server_mod._pid_alive(child.pid)  # reaped
+    server_mod._kill_pid(child.pid, server_mod.signal.SIGTERM)  # a gone PID is not an error
+
+
+def test_the_real_port_check_sees_a_listener_and_survives_a_bad_address():
+    import socket
+    from agent_loop import server as server_mod
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        assert server_mod._port_open(f"http://127.0.0.1:{listener.getsockname()[1]}/v1") is True
+    assert server_mod._port_open("http://[::1/v1") is False  # not an address: ValueError inside, not raised
 
 
 def test_ollama_gpu_only_must_be_true_or_false():
