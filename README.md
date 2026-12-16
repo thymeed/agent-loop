@@ -34,8 +34,9 @@ Needs Ollama (with the models above pulled) and Docker running.
 `qwen3.6-35b-a3b-ud-q3_k_m` on PolyStrata at `127.0.0.1:8080` through the `openai:` provider, so
 PolyStrata must be running with that model, and the extra package below must be installed
 (`requirements-openai.txt`; without it the loop stops at start-up and says so). Without PolyStrata
-`loop.py` runs, but an attempt that reaches the escalation fails at that call; `evals.py` stops before
-the first attempt and names the server (see "Starting the server on demand" for starting it automatically). To go back to
+`loop.py` runs, but an attempt that reaches the escalation fails at that call; `evals.py` stops
+before the first attempt and names the server (see "Starting the server on demand" for starting it
+automatically). To go back to
 `qwen3:8b` on Ollama (`ollama pull qwen3:8b`; thinking off, as before): run with
 `AGENT_LOOP_CONFIG=experiments\control.yaml`, or in `config.yaml` set `escalation: ollama:qwen3:8b`
 and add `model_options: {escalation: {reasoning: false}}`. To turn escalation off, delete the
@@ -110,9 +111,10 @@ the model that just answered not in the list).
 `evals.py` does not count it as one attempt's error: it saves the report so far, without the attempt that was
 running, and stops the whole eval.
 
-Before the first attempt, `evals.py` asks every `openai:` server in the config for `<address>/models` and stops, naming
-each one that does not answer with HTTP 200. The escalation server is not asked when `escalation_server` is set, since the loop starts it
-on demand; a server for any other role must already be up.
+Before the first attempt, `evals.py` asks every `openai:` server in the config for `<address>/models`
+and stops, naming each one that does not answer with HTTP 200. The escalation server is not asked
+when `escalation_server` is set, since the loop starts it on demand; a server for any other role
+must already be up.
 
 ## Run
 
@@ -180,11 +182,11 @@ What it shows, and what it does not:
 - The saving is almost all one task. `csvrow` escalations took 233 s with default thinking and
   7 s with it off, and none rescued anything in any variant: 0 of 15 `csvrow` attempts passed
   (0 of 3 in the earlier baseline too). That task was beyond both models in these runs.
-  Later note (2026-10-30): `csvrow` is rarely solved, not never. With stricter tests (11 instead
-  of 6), the control passed 1 of 10 (re-scored from saved code) and the path variant 1 of 10.
-  The real passes (control attempt 9, path attempt 2) were approved on the first lap, with no
-  escalation. Control attempt 10 was also approved under the 6 tests but has a quoting bug.
-  Across the 2026-10-30 `csvrow` runs, escalation (`qwen3:8b`) rescued no attempt. See
+  Later note (added 2026-12-05, about the 2026-10-30 runs): `csvrow` is rarely solved, not never.
+  With stricter tests (11 instead of 6), the control passed 1 of 10 (re-scored from saved code) and
+  the path variant 1 of 10. The real passes (control attempt 9, path attempt 2) were approved on the
+  first lap, with no escalation. Control attempt 10 was also approved under the 6 tests but has a
+  quoting bug. Across the 2026-10-30 `csvrow` runs, escalation (`qwen3:8b`) rescued no attempt. See
   "csvrow findings (2026-10-30)" below.
 - On `slugify` and `intervals`, thinking off rescued as many attempts as the other settings
   (2, 1 and 0 rescues for off, default and capped). Those counts are tiny: no evidence that
@@ -292,9 +294,11 @@ requirements: ['six==1.17.0']       # optional; installed at image build time on
   path is relative and inside the project (no `..`, drive letters, symlinks or `.git`).
   A bad path fails the lap; nothing from that reply is tested.
 - Tests run with `pytest` (`python -I -m pytest`, pinned in the image) in the Docker sandbox:
-  workspace mounted read-only, no network. On POSIX systems (not Windows) the loop first adds read permission (and enter
-  permission on folders) for every user, because the container runs as another user and a project file that is
-  `0600` would otherwise be invisible to it; it also makes a file the owner can already run runnable for everyone, never adds write, and skips symlinks. Packages in `requirements:` are installed while the
+  workspace mounted read-only, no network. On POSIX systems (not Windows) the loop first adds
+  read permission (and enter permission on folders) for every user, because the container runs
+  as another user and a project file that is `0600` would otherwise be invisible to it; it also
+  makes a file the owner can already run runnable for everyone, never adds write, and skips
+  symlinks. Packages in `requirements:` are installed while the
   image is built, never at test time, and they are code that runs inside the image. `pytest` and
   its dependencies (`pluggy`, `iniconfig`, `packaging`, `pygments`) are reserved there (any
   spelling is refused), since the image holds them fixed. Only `pytest` is pinned to a version;
@@ -402,14 +406,16 @@ harness checks first).
 - **The `reflect` variant** (off by default; `experiments/reflect.yaml` turns it on). After a red lap, the
   worker's model is asked for at most 6 short lines on which cases or rules the last attempt got wrong and what
   to change, and the next prompt shows them (kept to 1,500 characters; nothing parses them). It costs one more
-  model call per red lap, also before the escalation call, and shows under its own `reflect` row in the token
-  table, not as a lap; its tokens count against `--budget`. `experiments/caps.yaml` is the matching control: the same output caps (`num_predict`) on
-  every Ollama role and no variant. Whether it helps is not known: the design is in
+  model call per red lap, also before the escalation call, and shows under its own `reflect` row
+  in the token table, not as a lap; its tokens count against `--budget`.
+  `experiments/caps.yaml` is the matching control: the same output caps (`num_predict`) on every
+  Ollama role and no variant. Whether it helps is not known: the design is in
   `experiments/reflect-design.md`, written before any run.
 - **Fixtures are frozen on purpose.** `evals/projects/slugify` is a copy of `projects/slugify_demo`
   so editing the demo cannot change eval numbers. `evals/FIXTURES.sha256` pins everything under
   `evals/`; the test suite fails if a fixture changes until you run
-  `python -m agent_loop.fixtures evals --update` (the folder name is required), because earlier reports are no longer comparable after
+  `python -m agent_loop.fixtures evals --update` (the folder name is required), because earlier
+  reports are no longer comparable after
   a change.
 - **Hard set.** `evals-hard/` holds three harder project tasks, `shlexlite`, `semver` and `ini`, that
   the first screening run failed most of the time (rule and results in `experiments/hard-tasks.md`).

@@ -47,3 +47,9 @@ Screening run: default config plus output caps (`experiments/caps.yaml`), 3 atte
 - bucket: 2 of 3 passed; all 3 attempts escalated, 2 of 3 escalated attempts passed; mean 143.7 s; errors 0; DROPPED
 - osa: 2 of 3 passed; all 3 attempts escalated, 2 of 3 escalated attempts passed; mean 201.5 s; errors 0; DROPPED
 - ini: 0 of 3 passed; all 3 attempts escalated, 0 of 3 escalated attempts passed; mean 351.2 s; errors 0; KEPT
+
+## Dated note, 2026-12-16: when the rule was written (appended; nothing above is edited)
+
+- I first wrote the rule, in a scratch copy, at 2026-12-06 20:58:49 local time, 16 s before the screening run started
+  (20:59:05, `hard-screen-20261206-205905-9ab9.json`).
+- The "2026-12-07" in the title is the UTC date of that moment.

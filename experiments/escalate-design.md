@@ -144,3 +144,10 @@ Per attempt the early arm cost about the same as control, but it passed 9 times 
 - Why the 35B passed less often when it came in at lap 2. I did not read the traces to find out.
 - Anything about code or research tasks, or about tasks the setup already passes without an escalation.
 - One run per arm on one machine, 6 days apart, so drift between the runs is not controlled.
+
+## Dated note, 2026-12-16: the stopped early run (appended; nothing above is edited)
+
+- The stopped early run `escalate-early-20261213-200909-e33d.json` (46 of 80 attempts, left out) had csvrow 15 of 20,
+  2 of them passed on lap 1 with no escalation.
+- The full early run had csvrow 9 of 20 and no lap-1 pass.
+- The stopped run decides nothing; this is only for the record.
