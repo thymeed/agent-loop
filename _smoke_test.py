@@ -4859,6 +4859,49 @@ def test_a_markdown_decorated_approval_counts_and_a_negated_one_does_not():
     assert result["approved"] is False and result["rejections"] == 1, result
 
 
+def test_list_markers_and_zero_width_characters_before_approved_are_skipped_nothing_else():
+    state = {"task": "t", "plan": "p", "work": "w", "tests_passed": True, "test_output": "ok"}
+    cases = {
+        "- APPROVED fine": True, "+ APPROVED fine": True, "1. APPROVED fine": True, "1) APPROVED fine": True,
+        "\u200bAPPROVED fine": True, "\ufeffAPPROVED": True, "\u200cAPPROVED": True, "\u200dAPPROVED": True,
+        "\u2060APPROVED": True, "- **APPROVED** fine": True, "\ufeff**APPROVED**": True,
+        "- NOT APPROVED": False, "\u200bNOT APPROVED": False, "1. NOT APPROVED": False, "Not approved": False,
+        "REJECTED, but APPROVED later": False, "- REJECTED APPROVED later": False, "- The result is APPROVED": False,
+        "-APPROVED": False, "+APPROVED": False, "1.APPROVED": False, "1)APPROVED": False,
+        "APPROVEDNOT": False, "APPROVEDLY ok": False, "_APPROVED_": True, "APPROVED.": True, "APPROVED, fine": True,
+        "2026. APPROVED": False, "12. APPROVED": True,
+        "APPROVED_NOT": False, "APPROVED_BUT_NOT": False, "APPROVED\u00c9": False, "APPROVED\u200bNOT": False,
+        "APPROVED\u0301": False, "APPROVED-ish": False, "NOT APPROVED": False,
+        "__APPROVED__ yes": True, "**APPROVED** ok": True, "`APPROVED`": True, "APPROVED": True, "APPROVED_": True,
+        "APPROVED - fine": True, "APPROVED!": True, "APPROVED?": True, "APPROVED: ok": True, "APPROVED; ok": True,
+        "APPROVED) ok": True, "APPROVED] ok": True, "APPROVED\n\nlooks good": True,
+        # only ordinary whitespace and a non-breaking space end the word
+        "APPROVED ok": True, "APPROVED\tok": True, "APPROVED\r\nok": True, "APPROVED\fok": True,
+        "APPROVED\vok": True, "APPROVED\xa0ok": True,
+        "APPROVED\x1cX": False, "APPROVED\x1dX": False, "APPROVED\x1eX": False, "APPROVED\x1fX": False,
+        "APPROVED\x85X": False, "APPROVED X": False,
+    }
+    for reply, expected in cases.items():
+        with mock.patch.dict(agent_nodes.MODELS, {"reviewer": FakeLLM(reply)}):
+            got = agent_nodes.reviewer(state)["approved"]
+        assert got is expected, (reply, got)
+
+
+def test_a_reply_that_continues_the_word_is_rejected_even_with_passing_tests():
+    state = {"task": "t", "plan": "p", "work": "w", "tests_passed": True, "test_output": "ok"}
+    with mock.patch.dict(agent_nodes.MODELS, {"reviewer": FakeLLM("APPROVED_NOT")}):
+        result = agent_nodes.reviewer(state)
+    assert result["approved"] is False and result["rejections"] == 1, result
+
+
+def test_a_decorated_approval_with_failed_tests_stays_a_rejection():
+    state = {"task": "t", "plan": "p", "work": "w", "tests_passed": False, "test_output": "1 failed"}
+    for reply in ("**APPROVED** looks right", "- APPROVED fine", "\ufeffAPPROVED"):
+        with mock.patch.dict(agent_nodes.MODELS, {"reviewer": FakeLLM(reply)}):
+            result = agent_nodes.reviewer(state)
+        assert result["approved"] is False and result["rejections"] == 1, (reply, result)
+
+
 def _variants(*names):
     """Pin the prompt switches for one block, so the suite never depends on AGENT_LOOP_CONFIG."""
     return mock.patch.dict(agent_nodes.CONFIG, {"prompt_variants": list(names)})
@@ -5448,12 +5491,33 @@ def test_owner_reply_without_a_usable_content_length_still_gets_411():
     import pathlib, tempfile
     root = pathlib.Path(tempfile.mkdtemp())
     _paused_fixture(root)
-    with mock.patch.object(__import__("agent_loop.dashboard", fromlist=["x"]), "POST_INTERVAL", 0), _dashboard(root) as c:
+    with _dashboard(root) as c:
         base = {"Cookie": "dash=testtoken", "Content-Type": "application/json",
                 "Origin": f"http://127.0.0.1:{c.server.port}", "X-CSRF": c.server.csrf}
-        for extra in ({}, {"Content-Length": "abc"}):
+        for extra in ({}, {"Content-Length": "abc"}, {"Content-Length": "+10"}, {"Content-Length": "1_0"}):
             data = _raw_post(c, dict(base, **extra), path="/api/owner_reply")
             assert b" 411 " in data.split(b"\r\n", 1)[0], (extra, data[:80])
+
+
+def test_content_length_accepts_only_ascii_digits():
+    """int() also takes '+10', '1_0' and non-ASCII digits (Arabic-Indic here): none is a length."""
+    from agent_loop import dashboard
+    for raw in ("+10", "1_0", "\xa010", "\u0661\u0660", "-1", "", "abc", "1.0"):
+        assert dashboard._content_length(raw) is None, raw
+    # Surrounding spaces and tabs are allowed by HTTP (the parser keeps trailing ones).
+    assert dashboard._content_length(" 10 ") == 10 and dashboard._content_length("10\t") == 10
+    assert dashboard._content_length("10") == 10 and dashboard._content_length("0") == 0
+
+
+def test_owner_reply_with_a_trailing_space_after_the_length_is_not_a_411():
+    import pathlib, tempfile
+    root = pathlib.Path(tempfile.mkdtemp())
+    _paused_fixture(root)
+    with _dashboard(root) as c:
+        base = {"Cookie": "dash=testtoken", "Content-Type": "application/json",
+                "Origin": f"http://127.0.0.1:{c.server.port}", "X-CSRF": c.server.csrf}
+        data = _raw_post(c, dict(base, **{"Content-Length": "0 "}), path="/api/owner_reply")
+        assert b" 413 " in data.split(b"\r\n", 1)[0], data[:80]
 
 
 def test_openai_provider_only_talks_to_this_machine():
@@ -5471,6 +5535,41 @@ def test_openai_provider_only_talks_to_this_machine():
         except ValueError:
             continue
         raise AssertionError(f"{bad!r} must be refused")
+
+
+def test_load_config_refuses_an_unknown_provider_for_any_role():
+    import pathlib, tempfile
+    from agent_loop import config
+    tmp = pathlib.Path(tempfile.mkdtemp())
+    for role in ("lead", "escalation"):
+        for spec in ("anthropic:claude", "other:model", "nope", "Ollama:x"):
+            try:
+                config.load_config(_cfg(tmp, "prov.yaml", "models:" + NL + f"  {role}: " + spec + NL), env={})
+            except ValueError as exc:
+                assert role in str(exc) and spec in str(exc), (role, exc)
+            else:
+                raise AssertionError(f"{role}: {spec!r} must be refused by load_config")
+    ok = config.load_config(_cfg(tmp, "ok.yaml", "models:" + NL + "  lead: ollama:a" + NL + "  escalation: openai:m@http://127.0.0.1:8080/v1" + NL), env={})
+    assert ok["models"]["lead"] == "ollama:a"
+
+
+def test_load_config_checks_the_provider_before_the_options_and_the_shape_of_each_spec():
+    import pathlib, tempfile
+    from agent_loop import config
+    tmp = pathlib.Path(tempfile.mkdtemp())
+    opts = NL + "model_options:" + NL + "  lead:" + NL + "    reasoning: true" + NL
+    cases = [("anthropic:x" + opts, "unknown provider"), ("5" + opts, "'provider:model' string"),
+             ("null", "'provider:model' string"), ("'ollama'", "names no model"), ('"ollama:"', "names no model"),
+             ("'openai'", "names no model"), ("'openai:m'", "has no address"),
+             ("'openai:@http://127.0.0.1:8080/v1'", "names no model"),
+             ("'openai: @http://127.0.0.1:8080/v1'", "names no model")]
+    for spec, wanted in cases:
+        try:
+            config.load_config(_cfg(tmp, "shape.yaml", "models:" + NL + "  lead: " + spec + NL), env={})
+        except ValueError as exc:
+            assert wanted in str(exc) and "lead" in str(exc), (spec, exc)
+        else:
+            raise AssertionError(f"{spec!r} must be refused")
 
 
 def test_make_llm_openai_needs_an_explicit_local_address():
@@ -5597,6 +5696,7 @@ def test_preflight_stops_before_a_run_when_an_openai_server_is_down():
             raise AssertionError("a down openai: server passed the preflight")
         except SystemExit as exc:
             assert "worker at http://127.0.0.1:9/v1" in str(exc) and "escalation at http://127.0.0.1:8080/v1" in str(exc), exc  # each one
+            assert "experiments\\control.yaml" in str(exc), exc  # it names the Ollama-only way out
         assert asked == [(models, settings)], asked  # it asks about the configured roles and start setting
         with mock.patch.object(evals, "unreachable_servers", lambda m, s: []):
             evals.preflight()  # all up: passes
