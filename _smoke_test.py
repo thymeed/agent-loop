@@ -2292,6 +2292,66 @@ def test_workspace_is_made_readable_for_the_sandbox_user():
     _check_workspace_readable(root)
 
 
+def test_make_readable_refuses_a_symlinked_root():
+    """A workspace that is itself a symlink is refused, and the sandbox will not run it."""
+    root = _SCRATCH / "readable-link"
+    root.mkdir()
+    (root / "real").mkdir()
+    ws = root / "ws"
+    try:
+        os.symlink(root / "real", ws, target_is_directory=True)
+    except OSError:
+        print("  (symlinks not permitted here - skipped)")
+        return
+    try:
+        workspace.make_readable(ws)
+    except workspace.WorkspaceError as exc:
+        assert "symlink" in str(exc), str(exc)
+    else:
+        raise AssertionError("make_readable accepted a workspace that is a symlink")
+
+    def no_run(*args, **kwargs):
+        raise AssertionError("the sandbox ran a command for a workspace it never checked")
+
+    with _docker_mode(), mock.patch.object(sandbox.subprocess, "run", no_run):
+        ok, out = sandbox.run_project_tests(ws, "pytest", [])
+    assert not ok and "symlink" in out, out
+
+
+def test_make_readable_does_not_follow_a_link_that_passes_the_check():
+    """A link swapped in after the type check (lstat reports a file or a folder) is still not followed:
+    nothing outside the workspace changes mode. POSIX only."""
+    if os.name == "nt":
+        return  # Windows has no such modes; Docker Desktop maps them
+    import stat
+    root = _SCRATCH / "readable-lie"
+    outside_dir = root / "outside"
+    outside_dir.mkdir(parents=True)
+    outside = outside_dir / "secret.txt"
+    outside.write_text("secret\n", encoding="utf-8")
+    os.chmod(outside, 0o600)
+    os.chmod(outside_dir, 0o700)
+    real_lstat = os.lstat
+    lies = {"filelink": stat.S_IFREG, "dirlink": stat.S_IFDIR}
+
+    def lying_lstat(path, *args, **kwargs):
+        st = real_lstat(path, *args, **kwargs)
+        kind = lies.get(os.path.basename(os.fspath(path)))
+        return os.stat_result((kind | 0o755,) + tuple(st)[1:]) if kind else st
+
+    for name, target in [("filelink", outside), ("dirlink", outside_dir)]:
+        project = root / f"project-{name}"
+        project.mkdir()
+        os.symlink(target, project / name)
+        with mock.patch.object(os, "lstat", lying_lstat):
+            try:
+                workspace.make_readable(project)
+            except OSError:
+                assert name == "dirlink"  # refusing to open a link as a folder is fine; following it is not
+        assert stat.S_IMODE(outside.stat().st_mode) == 0o600, (name, oct(outside.stat().st_mode))
+        assert stat.S_IMODE(outside_dir.stat().st_mode) == 0o700, (name, oct(outside_dir.stat().st_mode))
+
+
 def test_project_tests_make_the_workspace_readable_before_the_container_starts():
     import pathlib, tempfile
     ws = pathlib.Path(tempfile.mkdtemp())

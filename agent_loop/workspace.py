@@ -89,26 +89,62 @@ def copy_project(src: Path, dest: Path, *, max_bytes: int) -> list[str]:
     return sorted(skipped)
 
 
+def _read_and_enter(mode: int) -> int:
+    """Add read and search, keeping whatever the folder already had."""
+    return stat.S_IMODE(mode) | 0o555
+
+
+def _read_file(mode: int) -> int:
+    """Add read, plus execute where the owner can already execute."""
+    current = stat.S_IMODE(mode)
+    return current | 0o444 | (0o111 if current & 0o100 else 0)
+
+
+def _chmod_nofollow(name: str, dir_fd, mode_fn) -> None:
+    """Apply `mode_fn` to `name`'s own mode, never following a symlink."""
+    if os.chmod in os.supports_follow_symlinks:  # macOS and the BSDs: lchmod
+        mode = os.lstat(name, dir_fd=dir_fd).st_mode
+        if not stat.S_ISLNK(mode):
+            os.chmod(name, mode_fn(mode), dir_fd=dir_fd, follow_symlinks=False)
+    else:  # Linux: chmod(2) has no nofollow, so go through the /proc/self/fd handle
+        fd = os.open(name, os.O_PATH | os.O_NOFOLLOW, dir_fd=dir_fd)
+        try:
+            st = os.fstat(fd)
+            if stat.S_ISLNK(st.st_mode):
+                return
+            os.chmod(f"/proc/self/fd/{fd}", mode_fn(st.st_mode))
+        finally:
+            os.close(fd)
+
+
 def make_readable(root: Path) -> None:
     """Let every user read the workspace and enter its folders (POSIX only; a no-op on Windows).
 
     `copy_project` keeps each file's mode, so a project file that is 0600 stays 0600, and the sandbox
     container runs as another user (uid 65534) that then sees nothing. This only adds read, and execute
     on folders and on files the owner can already execute; it never adds write. Symlinks are skipped,
-    not followed, so a link cannot make this change a file outside the workspace."""
+    not followed, so a link cannot make this change a file outside the workspace; a root that is itself a
+    symlink is refused with WorkspaceError, on every OS."""
+    if Path(root).is_symlink():
+        raise WorkspaceError(f"workspace root is a symlink: {root}")
     if os.name == "nt":
         return
-    todo = [Path(root)]
-    while todo:
-        path = todo.pop()
-        if path.is_symlink():
-            continue
-        mode = stat.S_IMODE(path.stat().st_mode)
-        if path.is_dir():
-            os.chmod(path, mode | 0o555)  # before listing it: the owner may not be able to enter it yet
-            todo.extend(path.iterdir())
-        elif path.is_file():
-            os.chmod(path, mode | 0o444 | (0o111 if mode & 0o100 else 0))
+    _readable_dir(os.fspath(root), None)
+
+
+def _readable_dir(name: str, parent_fd) -> None:
+    """Make folder `name` and everything under it readable, one open folder per level."""
+    _chmod_nofollow(name, parent_fd, _read_and_enter)  # before opening it: the owner may not be able to enter it yet
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+    try:
+        for entry in os.listdir(fd):
+            mode = os.lstat(entry, dir_fd=fd).st_mode
+            if stat.S_ISDIR(mode):
+                _readable_dir(entry, fd)
+            elif stat.S_ISREG(mode):
+                _chmod_nofollow(entry, fd, _read_file)
+    finally:
+        os.close(fd)
 
 
 def project_files(root: Path) -> list[str]:
