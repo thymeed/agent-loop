@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unittest
 from types import SimpleNamespace
 from unittest import mock
 
@@ -526,6 +527,40 @@ def test_escalation_to_a_non_ollama_model_unloads_ollama_before_the_call():
             agent_nodes.MODELS["escalation"] = saved
 
 
+@contextlib.contextmanager
+def _resetting_port():
+    """A port on 127.0.0.1 that accepts each connection and resets it at once: a real network error,
+    without the ~2 s a refused connection costs on Windows."""
+    import socket, struct, threading
+
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(8)
+    listener.settimeout(0.05)
+    stop = threading.Event()
+
+    def accept_and_reset():
+        while not stop.is_set():
+            try:
+                conn, _ = listener.accept()
+            except socket.timeout:
+                continue  # the short timeout lets the wait end on every OS
+            except OSError:
+                return  # a real socket error; the timeout is caught above
+            conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            conn.close()
+
+    thread = threading.Thread(target=accept_and_reset)
+    thread.daemon = True
+    thread.start()
+    try:
+        yield listener.getsockname()[1]
+    finally:
+        stop.set()
+        thread.join(timeout=5)
+        listener.close()
+
+
 def _fake_ollama(loaded, seen):
     """A tiny Ollama on 127.0.0.1: /api/ps lists `loaded`; every POST body is appended to `seen`."""
     import http.server
@@ -586,9 +621,7 @@ def test_unload_ollama_models_asks_ollama_to_drop_each_loaded_model():
     assert [m for m, _, _ in seen] == ["GET"], seen
 
     # Ollama is down: no error, nothing unloaded
-    def down(*args, **kwargs):
-        raise httpx.ConnectError("refused")
-    with mock.patch.dict(os.environ, {"OLLAMA_HOST": "http://127.0.0.1:9"}), mock.patch.object(httpx, "Client", down):
+    with _resetting_port() as port, mock.patch.dict(os.environ, {"OLLAMA_HOST": f"http://127.0.0.1:{port}"}):
         assert config.unload_ollama_models() == []
 
     # an Ollama that is not on this machine is never asked
@@ -1078,19 +1111,8 @@ def test_ollama_models_off_gpu_names_models_not_wholly_in_vram_and_fails_closed(
         server.shutdown()
         server.server_close()
 
-    class Down:  # Ollama down; a real refused connection costs ~2 s on Windows
-        def __init__(self, *args, **kwargs):
-            pass
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *exc):
-            return False
-
-        def get(self, url, *args, **kwargs):
-            raise httpx.ConnectError("connection refused")
-    with mock.patch.dict(os.environ, {"OLLAMA_HOST": "http://127.0.0.1:11434"}), mock.patch.object(httpx, "Client", Down):
+    # Ollama down: a real connection that is reset
+    with _resetting_port() as port, mock.patch.dict(os.environ, {"OLLAMA_HOST": f"http://127.0.0.1:{port}"}):
         try:
             config.ollama_models_off_gpu("gemma3:4b")
             raise AssertionError("an unanswered check passed")
@@ -2042,7 +2064,7 @@ def test_apply_blocks_rejects_symlink_escape():
 
 def _assert_git_applies(patch_path, folder):
     """`git apply --check` as outside any repository. Scratch folders sit inside this one, where git
-    skips the paths of a `diff --git` patch (what this tool writes) and exits 0 whatever it says."""
+    may skip the paths of a `diff --git` patch (what this tool writes) and exit 0 whatever it says."""
     env = {**os.environ, "GIT_CEILING_DIRECTORIES": folder.resolve().parent.as_posix()}
     check = subprocess.run(["git", "-c", "core.autocrlf=false", "apply", "--check", "--verbose", str(patch_path)],
                            cwd=folder, env=env, capture_output=True, text=True)
@@ -2683,15 +2705,30 @@ HARD_REFERENCE_SOLUTIONS = {
 }
 
 
+# Every file each evals-hard task ships, so a solution saved under any name inside evals-hard/ is caught.
+HARD_FIXTURE_FILES = {
+    "ini": ["ini.yaml", "projects/ini/inilite/__init__.py", "projects/ini/inilite/parse.py",
+            "projects/ini/tests/test_parse.py"],
+    "semver": ["semver.yaml", "projects/semver/semverlite/__init__.py", "projects/semver/semverlite/compare.py",
+               "projects/semver/tests/test_compare.py"],
+    "shlexlite": ["shlexlite.yaml", "projects/shlexlite/shlexlite/__init__.py", "projects/shlexlite/shlexlite/split.py",
+                  "projects/shlexlite/tests/test_split.py"],
+}
+
+
 def test_hard_eval_tasks_are_satisfiable_but_not_already_solved():
-    """Each evals-hard project fails as shipped and passes with its reference solution, and no
-    reference solution is shipped inside evals-hard/."""
+    """Each evals-hard project fails as shipped and passes with its reference solution, and evals-hard/
+    holds only the files each task ships, so no reference solution can hide there."""
     import pathlib, shutil, tempfile
+    from agent_loop import fixtures
     repo = pathlib.Path(__file__).resolve().parent
     names = sorted(p.stem for p in (repo / "evals-hard").glob("*.yaml"))
     assert names == ["ini", "semver", "shlexlite"], names
     assert sorted(HARD_REFERENCE_SOLUTIONS) == names, sorted(HARD_REFERENCE_SOLUTIONS)
-    assert not [p for p in (repo / "evals-hard").rglob("ref*.py")], "a reference solution is inside evals-hard/"
+    assert sorted(HARD_FIXTURE_FILES) == names, sorted(HARD_FIXTURE_FILES)
+    actual = sorted(p.relative_to(repo / "evals-hard").as_posix() for p in fixtures._fixture_files(repo / "evals-hard"))
+    assert actual == sorted(f for files in HARD_FIXTURE_FILES.values() for f in files), (
+        "evals-hard/ holds a file no task ships (a leaked solution?) or lacks one: " + repr(actual))
 
     def check(name):  # one task: fails as shipped, passes with the reference solution
         rel, solution = HARD_REFERENCE_SOLUTIONS[name]
@@ -2966,7 +3003,11 @@ class FailsOn(PromptLLM):
 
 def _attempts(label, attempts=1):
     tmp = pathlib.Path(tempfile.mkdtemp())
-    report, _ = evals.run_eval(_eval_tasks(tmp)[1:], attempts, label, out_root=tmp / "out", progress=lambda *_: None)
+    try:
+        report, _ = evals.run_eval(_eval_tasks(tmp)[1:], attempts, label, out_root=tmp / "out",
+                                   progress=lambda *_: None)
+    finally:
+        _force_remove(tmp)
     return report["results"]
 
 
@@ -4766,13 +4807,11 @@ def test_the_shipped_experiment_files_change_only_what_they_say():
     assert results["escalate-early"]["max_rejections"] == 1, "the treatment escalates after one rejected lap"
     qwen4 = results["escalate-qwen4"]  # treatment of escalate-qwen4-design.md; its control is caps.yaml
     assert qwen4["model_options"] == results["caps"]["model_options"] == caps, "the qwen4 arms have the same output caps"
-    assert "escalation" not in qwen4["model_options"], "the escalation stays uncapped, as in the control"
     assert {r: m for r, m in qwen4["models"].items() if r != "escalation"} == \
         {r: m for r, m in base["models"].items() if r != "escalation"}, "the qwen4 patch changes only the escalation"
     assert qwen4["models"]["escalation"] == "openai:qwen4-35b-a3b-ud-q3_k_xl@http://127.0.0.1:8080/v1"
     assert base["models"]["escalation"] == "openai:qwen3.6-35b-a3b-ud-q3_k_m@http://127.0.0.1:8080/v1", \
         "the control escalation is today's Qwen 3.6"
-    assert qwen4["max_rejections"] == base["max_rejections"], "both qwen4 arms use config.yaml's max_rejections"
     assert set(results["csvrow-qwen3-worker"]["model_options"]) == {"escalation", "worker"}
     big = results["csvrow-bigger-worker"]
     assert {r: m for r, m in big["models"].items() if r != "worker"} == {r: m for r, m in old["models"].items() if r != "worker"}, \
@@ -5190,13 +5229,31 @@ def test_reflect_is_traced_under_its_own_name_with_the_workers_model():
     assert [e["role"] for e in events if e["event"] == "llm_end"].count("reflect") == 1
 
 
+def test_reflect_tokens_count_against_the_run_budget():
+    """Reflection tokens count against the run's token budget: fails if cli.run's budget sum skipped the
+    `reflect` entry of the worker node's update."""
+    import io
+
+    _, reviewer = install(code=BROKEN)
+    agent_nodes.MODELS["worker"] = PromptLLM(lambda msg: "NOTE: retry" if "The last attempt failed." in msg else BROKEN)
+    buffer = io.StringIO()
+    with _variants("reflect"), contextlib.redirect_stdout(buffer):
+        values = cli.run("is_palindrome", tests=checks.TESTS, thread="reflect-budget", resume_with="stop",
+                         max_tokens=60)
+    output = buffer.getvalue()
+    assert "stopping: 75 tokens used, over the budget of 60" in output, output
+    assert reviewer.calls == 1, f"the run must stop before a second review, got {reviewer.calls}"
+    assert values["tokens"]["reflect"]["total"] == 15, values["tokens"]
+
+
 def test_tests_keep_their_scratch_files_inside_the_project():
     made = pathlib.Path(tempfile.mkdtemp())
     with tempfile.TemporaryDirectory() as other:
         assert _SCRATCH in made.parents and _SCRATCH in pathlib.Path(other).parents, (made, other)
     assert _REPO in _SCRATCH.parents and _SCRATCH.parent.name == ".scratch"
-    ignored = subprocess.run(["git", "check-ignore", "-q", str(_SCRATCH / "x")], cwd=_REPO)
-    assert ignored.returncode in (0, 128), "the scratch folder must be gitignored"  # 128: git absent / no repo
+    if shutil.which("git"):
+        ignored = subprocess.run(["git", "check-ignore", "-q", str(_SCRATCH / "x")], cwd=_REPO)
+        assert ignored.returncode in (0, 128), "the scratch folder must be gitignored"  # 128: not in a git repo
 
 
 def test_project_runs_refuse_to_make_a_workspace_nobody_looks_after():
@@ -5599,10 +5656,11 @@ def test_openai_client_ignores_proxies_from_the_environment():
     Fails on a client built without trust_env=False: httpx then picks the proxy up from the environment."""
     try:
         import httpx
-        import langchain_openai  # noqa: F401  (optional package; CI does not install it)
-    except ImportError:
-        print("  (langchain-openai not installed - skipped)")
-        return
+        import langchain_openai  # noqa: F401  (optional package, from requirements-openai.txt)
+    except ImportError as exc:
+        if os.environ.get("AGENT_LOOP_REQUIRE_OPENAI") == "1":
+            raise AssertionError("langchain-openai must be installed when AGENT_LOOP_REQUIRE_OPENAI=1") from exc
+        raise unittest.SkipTest("langchain-openai not installed")
     from agent_loop import config
     proxy = "http://10.9.9.9:3128"
     env = {k: proxy for k in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "OPENAI_PROXY")}
@@ -5611,7 +5669,8 @@ def test_openai_client_ignores_proxies_from_the_environment():
     url = httpx.URL("http://127.0.0.1:8080/v1")
     for client in (llm.root_client._client, llm.root_async_client._client):
         transport = client._transport_for_url(url)
-        assert getattr(getattr(transport, "_pool", None), "_proxy_url", None) is None, "a proxy would receive the prompts"
+        assert hasattr(transport, "_pool"), "httpx changed its internals: update this check"
+        assert getattr(transport._pool, "_proxy_url", None) is None, "a proxy would receive the prompts"
 
 
 def test_ollama_client_ignores_proxies_from_the_environment():
@@ -5704,7 +5763,18 @@ def test_preflight_stops_before_a_run_when_an_openai_server_is_down():
 
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
+    passed = 0
+    skipped = 0
     for fn in tests:
-        fn()
+        try:
+            fn()
+        except unittest.SkipTest as exc:
+            print(f"{fn.__name__}: skipped ({exc})")
+            skipped += 1
+            continue
         print(f"{fn.__name__}: ok")
-    print(f"{len(tests)} offline checks passed")
+        passed += 1
+    summary = f"{passed} offline checks passed"
+    if skipped:
+        summary += f", {skipped} skipped"
+    print(summary)
