@@ -1,4 +1,3 @@
-import os
 import re
 import shutil
 from pathlib import Path
@@ -88,7 +87,7 @@ def prepare(s: State):
         shutil.rmtree(partial, ignore_errors=True)
         skipped = workspace.copy_project(Path(s["project_dir"]), partial,
                                          max_bytes=CONFIG["max_project_bytes"])
-        os.replace(partial, dest)
+        workspace.replace(partial, dest)
         if skipped:
             print("note: not copied into the workspace (look like credentials): " + ", ".join(skipped))
     return {}

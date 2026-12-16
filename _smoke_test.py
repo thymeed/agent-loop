@@ -2527,6 +2527,103 @@ def test_project_prepare_is_idempotent_and_keeps_worker_changes():
     assert agent_nodes.prepare({"type": "code"}) == {} and agent_nodes.apply({"type": "code"}) == {}
 
 
+def test_prepare_retries_a_rename_that_windows_refuses_once():
+    root = _SCRATCH / "rename-retry" / "test_prepare_retries_a_rename_that_windows_refuses_once"
+    shutil.rmtree(root, ignore_errors=True)
+    root.mkdir(parents=True, exist_ok=True)
+    orig = _project(root / "orig", BUGGY)
+    state = {"type": "project", "project_dir": str(orig), "workspace": str(root / "ws")}
+    real_replace = os.replace
+    calls = []
+
+    def flaky(src, dst):
+        calls.append((src, dst))
+        if len(calls) == 1:
+            raise PermissionError(13, "in use")
+        return real_replace(src, dst)
+
+    with mock.patch("os.replace", side_effect=flaky), mock.patch("time.sleep") as fake_sleep:
+        agent_nodes.prepare(state)
+    assert (root / "ws" / "calc.py").exists()
+    assert not (root / "ws.partial").exists()
+    assert len(calls) == 2
+    assert [c[0][0] for c in fake_sleep.call_args_list] == [0.05]
+
+
+def test_save_report_retries_a_rename_that_windows_refuses_once():
+    import json
+    root = _SCRATCH / "rename-retry" / "test_save_report_retries_a_rename_that_windows_refuses_once"
+    shutil.rmtree(root, ignore_errors=True)
+    root.mkdir(parents=True, exist_ok=True)
+    report = {"label": "x", "results": [1, 2]}
+    path = root / "r.json"
+    real_replace = os.replace
+    calls = []
+
+    def flaky(src, dst):
+        calls.append((src, dst))
+        if len(calls) == 1:
+            raise PermissionError(13, "in use")
+        return real_replace(src, dst)
+
+    with mock.patch("os.replace", side_effect=flaky), mock.patch("time.sleep") as fake_sleep:
+        evals.save_report(report, path)
+    assert json.loads(path.read_text(encoding="utf-8")) == report
+    assert not path.with_suffix(".tmp").exists()
+    assert len(calls) == 2
+    assert [c[0][0] for c in fake_sleep.call_args_list] == [0.05]
+
+
+def test_rename_retry_raises_the_last_error_after_every_try_fails():
+    root = _SCRATCH / "rename-retry" / "test_rename_retry_raises_the_last_error_after_every_try_fails"
+    shutil.rmtree(root, ignore_errors=True)
+    root.mkdir(parents=True, exist_ok=True)
+    src = root / "src.txt"
+    src.write_text("rename me" + NL, encoding="utf-8")
+    dst = root / "dst.txt"
+    calls = []
+
+    def always_refused(src_, dst_):
+        calls.append((src_, dst_))
+        raise PermissionError(13, f"try {len(calls)}")
+
+    with mock.patch("os.replace", side_effect=always_refused), mock.patch("time.sleep") as fake_sleep:
+        try:
+            workspace.replace(src, dst)
+        except PermissionError as e:
+            message = str(e)
+        else:
+            assert False, "workspace.replace did not raise PermissionError"
+    assert "try 6" in message
+    assert len(calls) == 6
+    assert [c[0][0] for c in fake_sleep.call_args_list] == [0.05, 0.1, 0.2, 0.4, 0.8]
+    assert src.exists()
+
+
+def test_rename_retry_does_not_retry_other_errors():
+    root = _SCRATCH / "rename-retry" / "test_rename_retry_does_not_retry_other_errors"
+    shutil.rmtree(root, ignore_errors=True)
+    root.mkdir(parents=True, exist_ok=True)
+    src = root / "src.txt"
+    src.write_text("rename me" + NL, encoding="utf-8")
+    dst = root / "dst.txt"
+    calls = []
+
+    def always_missing(src_, dst_):
+        calls.append((src_, dst_))
+        raise FileNotFoundError(2, "gone")
+
+    with mock.patch("os.replace", side_effect=always_missing), mock.patch("time.sleep") as fake_sleep:
+        try:
+            workspace.replace(src, dst)
+        except FileNotFoundError:
+            pass
+        else:
+            assert False, "workspace.replace did not raise FileNotFoundError"
+    assert len(calls) == 1
+    assert fake_sleep.call_args_list == []
+
+
 def test_project_hard_gate_survives_an_approving_reviewer():
     import pathlib, tempfile
     root = pathlib.Path(tempfile.mkdtemp())

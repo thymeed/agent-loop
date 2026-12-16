@@ -18,7 +18,7 @@ from pathlib import Path
 
 import httpx
 
-from . import paired, runs, server, trace
+from . import paired, runs, server, trace, workspace
 from .cli import expand_task_files, run
 from .config import CONFIG, OffGpuError
 from .tasks import load_task
@@ -92,7 +92,7 @@ def save_report(report: dict, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp, path)  # a crash mid-write never leaves half a report
+    workspace.replace(tmp, path)  # a crash mid-write never leaves half a report
 
 
 def run_eval(task_files: list[str], attempts: int, label: str, *, out_root: Path = EVALS_DIR,

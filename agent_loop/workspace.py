@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import stat
+import time
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
@@ -35,6 +36,21 @@ _LANGUAGES = {"python", "py", "text", "txt", "bash", "sh", "shell", "diff", "yam
 
 class WorkspaceError(ValueError):
     """The project cannot be used as a workspace."""
+
+
+# On Windows a rename can fail for a moment while a virus scanner or indexer holds the file.
+RENAME_PAUSES = (0.05, 0.1, 0.2, 0.4, 0.8)  # seconds between tries
+
+
+def replace(src, dst) -> None:
+    """`os.replace`, tried again after each pause while it raises `PermissionError`; the last error is raised."""
+    for pause in RENAME_PAUSES:
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            time.sleep(pause)
+    os.replace(src, dst)
 
 
 # Files that look like credentials are never copied into a workspace: the workspace is
