@@ -14,7 +14,7 @@ from pathlib import Path
 
 from . import checks
 from .config import CONFIG
-from .workspace import make_readable
+from .workspace import WorkspaceError, make_readable
 
 DOCKERFILE = Path(__file__).resolve().parent.parent / "sandbox" / "Dockerfile"
 VERIFIER = Path(__file__).resolve().parent.parent / "sandbox" / "verify_pytest.py"  # the image's last build step
@@ -132,6 +132,8 @@ def run_project_tests(workspace: Path, command: str, requirements: list[str]) ->
         return False, why
     try:
         make_readable(workspace)  # the container user is not the owner of these files
+    except WorkspaceError as exc:
+        return False, str(exc)
     except OSError as exc:
         return False, f"could not make the workspace readable for the sandbox: {exc}"
     try:
