@@ -57,7 +57,8 @@
   let runs = [], runsById = {}, events = [], nextIndex = 0, items = [], lastSig = "";
   let patchCache = {}, evalReports = [], evalTicked = [], evalShown = null;
 
-  const roleClass = (role) => (["lead", "worker", "reviewer", "escalation"].includes(role) ? role : "worker");
+  const roleClass = (role) =>
+    (["lead", "worker", "reviewer", "escalation", "reflect"].includes(role) ? role : "worker");
 
   function badge(run) {
     const good = run.status === "finished" && run.result === "approved";
@@ -403,7 +404,9 @@
         svg("title", {}, sp.role + " · " + L.formatSeconds(sp.seconds))));
     }
     strip.append(svg("text", { x: 0, y: 66 }, "start"), svg("text", { x: 700, y: 66, "text-anchor": "end" }, L.formatSeconds(timeline.t1 - timeline.t0)));
-    const legend = el("div", { class: "legend" }, ["lead", "worker", "reviewer", "escalation"].map((r) =>
+    const legendRoles = ["lead", "worker", "reviewer", "escalation"]
+      .concat(roles.includes("reflect") ? ["reflect"] : []);
+    const legend = el("div", { class: "legend" }, legendRoles.map((r) =>
       el("span", {}, el("i", { class: "bar " + r }), r)));
     setChildren(body, el("div", { class: "grid" },
       el("div", { class: "card wide" }, el("h3", {}, "Model calls over time"), strip, legend),

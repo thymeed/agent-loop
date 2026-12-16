@@ -115,3 +115,11 @@ which applies to every Ollama role (today's 35B csvrow run used 8192 for the lea
   (its parent is `ollama.exe serve`).
 - Against the earlier same-day 35B runs (csvrow 10/10, the other five 15/15) this is csvrow 2/3 and the other five 14/15 (slugify 2/3). At these sample sizes one flip moves a task by 33 points,
   so this is not a measured change.
+
+## Dated note, 2026-12-16: start-up check (appended; nothing above is edited)
+
+- The note above says "there is no start-up check yet". Since #12 (`532317a`) there is one in `evals.py`: before the
+  first attempt it asks every `openai:` server in the config for `<address>/models` and stops, naming each one that does
+  not answer with HTTP 200.
+- `loop.py` still has no such check. When `escalation_server` is set, the escalation server is not asked, since the loop
+  starts it on demand.

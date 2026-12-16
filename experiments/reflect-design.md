@@ -115,3 +115,8 @@ from noise. `ini` was 0 of 5 in both arms, so no change could show there.
   to 32.
 - Every pass in both arms came after an escalation (7 of 7 in control, 5 of 5 in reflect), so the 35B did the passing work
   in both arms.
+
+## Dated note, 2026-12-16: the control's slow attempts (appended; nothing above is edited)
+
+- The slow-attempts bullet above lists only the reflect run. The control run also had two attempts over 800 s: ini 2
+  (995.5 s) and semver 1 (977.8 s). I did not look into why.
