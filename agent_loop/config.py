@@ -141,6 +141,20 @@ def load_config(path: Path = CONFIG_PATH, env=None) -> dict:
     if override is not None:
         _layer(cfg, override)
     cfg["override"] = override.name if override else None
+    for role, spec in cfg["models"].items():  # before the options check, which reads the provider
+        if not isinstance(spec, str):
+            raise ValueError(f"models.{role} must be a 'provider:model' string, got {spec!r}")
+        provider, sep, model = spec.partition(":")
+        if provider not in ("ollama", "openai"):
+            raise ValueError(f"models.{role}: unknown provider in {spec!r} (use 'ollama:<model>' or 'openai:<model>@<address>')")
+        if not sep or not model.strip():
+            raise ValueError(f"models.{role}: {spec!r} names no model (write 'ollama:<model>' or 'openai:<model>@<address>')")
+        if provider == "openai":
+            name, at, _ = model.rpartition("@")
+            if not at:
+                raise ValueError(f"models.{role}: {spec!r} has no address (write 'openai:<model>@http://127.0.0.1:<port>/v1')")
+            if not name.strip():
+                raise ValueError(f"models.{role}: {spec!r} names no model (write 'openai:<model>@http://127.0.0.1:<port>/v1')")
     _check_model_options(cfg)
     _check_prompt_variants(cfg)
     _check_escalation_server(cfg)

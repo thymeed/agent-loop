@@ -145,6 +145,13 @@ def list_eval_reports(root: Path) -> list[dict]:
     return out
 
 
+def _content_length(raw: str) -> int | None:
+    """A Content-Length that is only ASCII digits (spaces and tabs around it are allowed by HTTP);
+    int() alone also takes '+10', '1_0' and non-ASCII digits."""
+    raw = raw.strip(" \t")
+    return int(raw) if raw.isascii() and raw.isdigit() else None
+
+
 def fence_for(text: str) -> str:
     """A backtick fence longer than any backtick run in `text`, so the text cannot close it early."""
     longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
@@ -318,10 +325,7 @@ class _Handler(BaseHTTPRequestHandler):
         # Read a small body before any early answer: a server that replies and closes with the
         # body still unread resets the connection, and the client loses the answer. A body over
         # the limit is never read (it gets 413 below), so a bogus length cannot make us buffer it.
-        try:
-            length = int(self.headers.get("Content-Length", ""))
-        except ValueError:
-            length = None
+        length = _content_length(self.headers.get("Content-Length", ""))
         try:
             body = self.rfile.read(length) if length is not None and 0 < length <= MAX_POST_BYTES else b""
         except OSError:  # the client stalled or left before sending what it promised
