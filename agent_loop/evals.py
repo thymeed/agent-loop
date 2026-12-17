@@ -239,7 +239,7 @@ def preflight() -> None:
     if down:
         raise SystemExit("openai: server not answering: " + ", ".join(down)
                          + "  (start it first; only the escalation server can start on demand, with escalation_server;"
-                         + " or use the Ollama-only escalation: AGENT_LOOP_CONFIG=experiments\\control.yaml)")
+                         + " or use the Ollama-only escalation: AGENT_LOOP_CONFIG=experiments/control.yaml)")
 
 
 def config_line(cfg: dict) -> str:
