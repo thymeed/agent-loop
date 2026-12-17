@@ -3400,8 +3400,11 @@ FAKE_KEY = "sk-" + "B" * 24
 
 def _traced_run(root, *, reply=GOOD, thread="demo", resume="stop", tests=None):
     install(code=reply)
+    # A fresh InMemorySaver per call keeps checkpoint state from leaking across tests.
+    from langgraph.checkpoint.memory import InMemorySaver
     return cli.run("is_palindrome", tests=tests or checks.TESTS, thread=thread,
-                   runs_dir=root, resume_with=resume)
+                   runs_dir=root, resume_with=resume,
+                   app=graph_mod.compile_graph(InMemorySaver()))
 
 
 def _events(root, thread="demo"):
