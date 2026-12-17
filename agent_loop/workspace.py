@@ -41,9 +41,17 @@ class WorkspaceError(ValueError):
 # On Windows a rename can fail for a moment while a virus scanner or indexer holds the file.
 RENAME_PAUSES = (0.05, 0.1, 0.2, 0.4, 0.8)  # seconds between tries
 
+# Only Windows refuses a rename for a moment; on POSIX a `PermissionError` from a rename is
+# permanent, so it is raised at once.
+RETRY_REFUSED_RENAMES = os.name == "nt"
+
 
 def replace(src, dst) -> None:
-    """`os.replace`, tried again after each pause while it raises `PermissionError`; the last error is raised."""
+    """`os.replace`, retried after each pause while it raises `PermissionError` (Windows only);
+    the last error is raised."""
+    if not RETRY_REFUSED_RENAMES:
+        os.replace(src, dst)
+        return
     for pause in RENAME_PAUSES:
         try:
             os.replace(src, dst)
@@ -140,23 +148,60 @@ def make_readable(root: Path) -> None:
     container runs as another user (uid 65534) that then sees nothing. This only adds read, and execute
     on folders and on files the owner can already execute; it never adds write. Symlinks are skipped,
     not followed, so a link cannot make this change a file outside the workspace; a root that is itself a
-    symlink is refused with WorkspaceError, on every OS."""
+    symlink or a junction is refused with WorkspaceError, on every OS."""
     if Path(root).is_symlink():
         raise WorkspaceError(f"workspace root is a symlink: {root}")
+    if Path(root).is_junction():
+        raise WorkspaceError(f"workspace root is a junction: {root}")
     if os.name == "nt":
         return
-    _readable_dir(os.fspath(root), None)
+    _readable_tree(os.fspath(root))
 
 
-def _readable_dir(name: str, parent_fd) -> None:
-    """Make folder `name` and everything under it readable, one open folder per level."""
-    _chmod_nofollow(name, parent_fd, _read_and_enter)  # before opening it: the owner may not be able to enter it yet
-    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+def _readable_tree(root: str) -> None:
+    """Make folder `root` and everything under it readable, without recursing: the tree comes from model output and
+    can be deeper than Python's recursion limit or the open-file limit. Only the current folder stays open (two
+    for a moment while moving); the stack holds each parent's identity and its entries still to visit. Below the root
+    each folder is opened by its name from its parent, never by a full path, and going up opens ".." and checks that it
+    is the parent the walk came from, so a folder moved meanwhile cannot lead the walk out of the tree."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW  # Windows has no such flags and never gets here
+    _chmod_nofollow(root, None, _read_and_enter)  # before opening it: the owner may not be able to enter it yet
+    fd = os.open(root, flags)  # always the one open folder; the finally closes it
     try:
-        for entry in os.listdir(fd):
+        st = os.fstat(fd)
+        ident, entries = (st.st_dev, st.st_ino), iter(os.listdir(fd))
+        stack = []  # (identity, remaining entries) of each folder above the current one
+        while True:
+            entry = next(entries, None)
+            if entry is None:
+                if not stack:
+                    return
+                parent = os.open("..", flags, dir_fd=fd)
+                try:
+                    st = os.fstat(parent)
+                    if (st.st_dev, st.st_ino) != stack[-1][0]:
+                        raise WorkspaceError("a workspace folder was moved while it was being made readable")
+                except BaseException:
+                    os.close(parent)
+                    raise
+                ident, entries = stack.pop()
+                fd, old = parent, fd
+                os.close(old)
+                continue
             mode = os.lstat(entry, dir_fd=fd).st_mode
             if stat.S_ISDIR(mode):
-                _readable_dir(entry, fd)
+                _chmod_nofollow(entry, fd, _read_and_enter)
+                child = os.open(entry, flags, dir_fd=fd)
+                try:
+                    st = os.fstat(child)
+                    child_entries = iter(os.listdir(child))
+                except BaseException:
+                    os.close(child)  # nothing keeps it open yet, and the finally only knows the current folder
+                    raise
+                stack.append((ident, entries))
+                ident, entries = (st.st_dev, st.st_ino), child_entries
+                fd, old = child, fd
+                os.close(old)
             elif stat.S_ISREG(mode):
                 _chmod_nofollow(entry, fd, _read_file)
     finally:

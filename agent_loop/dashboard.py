@@ -145,6 +145,25 @@ def list_eval_reports(root: Path) -> list[dict]:
     return out
 
 
+def _drain(read1, set_timeout, clock, total_timeout: float, limit: int) -> None:
+    """Discard what a client still sends: at most `limit` bytes, within `total_timeout` seconds in all. Each read
+    waits only for the time left, so a client that trickles bytes cannot hold the thread past that. Stops at EOF,
+    at the byte limit, at the deadline or when a read fails."""
+    end, left = clock() + total_timeout, limit
+    try:
+        while left > 0:
+            remaining = end - clock()
+            if remaining <= 0:
+                break
+            set_timeout(remaining)
+            chunk = read1(min(left, 4096))
+            if not chunk:
+                break
+            left -= len(chunk)
+    except OSError:  # the client left, or stalled until the time ran out
+        pass
+
+
 def _content_length(raw: str) -> int | None:
     """A Content-Length that is only ASCII digits (spaces and tabs around it are allowed by HTTP);
     int() alone also takes '+10', '1_0' and non-ASCII digits."""
@@ -325,6 +344,25 @@ class _Handler(BaseHTTPRequestHandler):
         # Read a small body before any early answer: a server that replies and closes with the
         # body still unread resets the connection, and the client loses the answer. A body over
         # the limit is never read (it gets 413 below), so a bogus length cannot make us buffer it.
+        # Ambiguity: two different Content-Length values let a client and an intermediary frame the
+        # body differently (request smuggling), so the body's end is unknown and the connection
+        # cannot be reused. The same value repeated is allowed by HTTP and is read as usual.
+        # The 400 goes out first, then we half-close and discard what the client still sends (at most
+        # MAX_POST_BYTES, until EOF or `timeout` seconds in all): closing with that body unread would reset
+        # the connection and the client would lose the 400. This is a best effort: a body well over
+        # MAX_POST_BYTES, or one that arrives later than the time allows, can still reset the connection
+        # and cost the client the 400.
+        values = {value.strip(" \t") for value in (self.headers.get_all("Content-Length") or [])}
+        if len(values) > 1:
+            self.close_connection = True
+            self._deny(400, "conflicting Content-Length headers")
+            try:
+                self.wfile.flush()
+                self.connection.shutdown(socket.SHUT_WR)
+                _drain(self.rfile.read1, self.connection.settimeout, time.monotonic, self.timeout, MAX_POST_BYTES)
+            except OSError:  # the client left
+                pass
+            return
         length = _content_length(self.headers.get("Content-Length", ""))
         try:
             body = self.rfile.read(length) if length is not None and 0 < length <= MAX_POST_BYTES else b""

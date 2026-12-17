@@ -150,8 +150,8 @@ def load_config(path: Path = CONFIG_PATH, env=None) -> dict:
         if not sep or not model.strip():
             raise ValueError(f"models.{role}: {spec!r} names no model (write 'ollama:<model>' or 'openai:<model>@<address>')")
         if provider == "openai":
-            name, at, _ = model.rpartition("@")
-            if not at:
+            name, at, address = model.rpartition("@")
+            if not at or not address.strip():
                 raise ValueError(f"models.{role}: {spec!r} has no address (write 'openai:<model>@http://127.0.0.1:<port>/v1')")
             if not name.strip():
                 raise ValueError(f"models.{role}: {spec!r} names no model (write 'openai:<model>@http://127.0.0.1:<port>/v1')")
