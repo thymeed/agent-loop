@@ -1,8 +1,10 @@
 import re
 import subprocess
 import sys
+import time
 import uuid
 
+from . import deadline
 from .config import CONFIG
 
 TEST_TIMEOUT = CONFIG["test_timeout"]
@@ -58,22 +60,41 @@ def _docker_cmd(name: str) -> list[str]:
     ]
 
 
+DOCKER_STOP_TIMEOUT = 30  # seconds for each docker command that stops a container
+
+
+def stop_container(name: str) -> None:
+    """Stop a container whose docker client was cut off (killing the client leaves it running). A container that was
+    still being created cannot be killed yet, so it is removed a moment later. Runs past an eval attempt's deadline
+    too, so it has its own limit; a docker that hangs or is gone does not change the caller's result."""
+    try:
+        if subprocess.run(["docker", "kill", name], capture_output=True, check=False,
+                          timeout=DOCKER_STOP_TIMEOUT).returncode == 0:
+            return
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    time.sleep(1)
+    try:
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True, check=False, timeout=DOCKER_STOP_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
 def _execute(script: str) -> subprocess.CompletedProcess:
     """Run the script in the configured sandbox. May raise TimeoutExpired/OSError."""
     if SANDBOX == "local":
         return subprocess.run(
             [sys.executable, "-X", "utf8", "-I", "-c", script],
-            capture_output=True, encoding="utf-8", errors="replace", timeout=TEST_TIMEOUT, check=False,
+            capture_output=True, encoding="utf-8", errors="replace", timeout=deadline.cap(TEST_TIMEOUT), check=False,
         )
     name = f"agent-loop-{uuid.uuid4().hex[:12]}"
     try:
         return subprocess.run(
             _docker_cmd(name), input=script,
-            capture_output=True, encoding="utf-8", errors="replace", timeout=TEST_TIMEOUT, check=False,
+            capture_output=True, encoding="utf-8", errors="replace", timeout=deadline.cap(TEST_TIMEOUT), check=False,
         )
     except subprocess.TimeoutExpired:
-        # Killing the docker client leaves the container running; stop it by name.
-        subprocess.run(["docker", "kill", name], capture_output=True, check=False)
+        stop_container(name)
         raise
 
 
@@ -138,7 +159,8 @@ def verify_sandbox() -> tuple[bool, str]:
 
 
 def run_tests(code: str, tests: list[str] | None = None) -> tuple[bool, str]:
-    """Run `code` plus the asserts in the sandbox; never raises."""
+    """Run `code` plus the asserts in the sandbox. Failures come back as (False, text); the only exception is
+    deadline.AttemptTimeout when the attempt's deadline has passed before the test run starts."""
     if not code.strip():
         return False, "no Python code found in the worker output"
     safe, why = verify_sandbox()
@@ -148,8 +170,8 @@ def run_tests(code: str, tests: list[str] | None = None) -> tuple[bool, str]:
     script = f"{code}\n\n\n{body}\nprint('ALL TESTS PASSED')\n"
     try:
         proc = _execute(script)
-    except subprocess.TimeoutExpired:
-        return False, f"timeout after {TEST_TIMEOUT}s"
+    except subprocess.TimeoutExpired as exc:
+        return False, f"timeout after {exc.timeout:g}s"
     except OSError as exc:  # interpreter or docker missing / not executable
         hint = " (install Docker and start it)" if SANDBOX == "docker" else ""
         return False, f"could not start sandbox: {exc}{hint}"

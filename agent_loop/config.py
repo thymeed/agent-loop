@@ -192,10 +192,13 @@ def make_llm(spec: str, options: dict | None = None):
     provider, _, model = spec.partition(":")
     if provider == "ollama":
         from langchain_ollama import ChatOllama
+        # The transport cuts a request at the eval attempt's deadline and does nothing outside an attempt.
+        from .deadline import DeadlineTransport
         # Ollama's default context is small and silently truncates long prompts.
         # trust_env=False: Ollama runs on this machine, so an HTTP_PROXY/ALL_PROXY in the environment
         # must not carry prompts and code elsewhere (httpx follows those variables by default).
         return ChatOllama(model=model, num_ctx=CONFIG["num_ctx"], client_kwargs={"trust_env": False},
+                          sync_client_kwargs={"transport": DeadlineTransport()},
                           **(options or {}))
     if provider == "openai":
         # An OpenAI-compatible server on this machine, e.g. "openai:model@http://127.0.0.1:8080/v1".
@@ -212,9 +215,13 @@ def make_llm(spec: str, options: dict | None = None):
         # The address is this machine, so the client must not route it through a proxy from the
         # environment (HTTP_PROXY, ALL_PROXY, OPENAI_PROXY): that would send prompts and code elsewhere.
         import httpx
+        from .deadline import DeadlineTransport
         # A local server needs no key; this value is never a real credential.
-        return ChatOpenAI(model=model, base_url=base_url, api_key="not-needed-for-a-local-server",
-                          http_client=httpx.Client(trust_env=False), http_async_client=httpx.AsyncClient(trust_env=False),
+        return ChatOpenAI(model=model,
+                          base_url=base_url,
+                          api_key="not-needed-for-a-local-server",
+                          http_client=httpx.Client(trust_env=False, transport=DeadlineTransport()),
+                          http_async_client=httpx.AsyncClient(trust_env=False),
                           openai_proxy=None)
     raise ValueError(f"unknown provider {provider!r} in {spec!r}")
 
@@ -274,13 +281,14 @@ def unload_ollama_models() -> list[str]:
     needs, and it runs slower. Best effort: Ollama down, not on this machine, or any error leaves the models
     loaded and the run goes on. Only this machine's Ollama is asked (127.0.0.1, ::1 or localhost)."""
     import httpx
+    from . import deadline
     unloaded: list[str] = []
     try:
         base = _ollama_base()
         if base is None:
             return unloaded
         # trust_env=False: same reason as the ChatOllama client, no proxy from the environment.
-        with httpx.Client(trust_env=False, timeout=5) as client:
+        with httpx.Client(trust_env=False, timeout=deadline.quick(5)) as client:
             loaded = [m["name"] for m in client.get(f"{base}/api/ps").json().get("models", [])]
             for name in loaded:
                 client.post(f"{base}/api/generate", json={"model": name, "keep_alive": 0}).raise_for_status()

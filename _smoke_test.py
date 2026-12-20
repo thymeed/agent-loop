@@ -3322,6 +3322,371 @@ def test_rename_retry_rules():
         assert src.exists(), f"{name}: expected {src} to still exist"
 
 
+def test_deadline_is_off_outside_an_attempt():
+    from agent_loop import deadline
+
+    now = [100.0]
+    with mock.patch.object(deadline, "_clock", lambda: now[0]):
+        assert deadline.remaining() is None
+        assert deadline.expired() is False
+        assert deadline.cap(15) == 15
+        deadline.check()
+
+
+def test_deadline_until_sets_cuts_and_restores():
+    from agent_loop import deadline
+
+    now = [100.0]
+
+    def expect_timeout(call):
+        try:
+            call()
+        except deadline.AttemptTimeout:
+            return
+        assert False, "deadline did not raise AttemptTimeout"
+
+    with mock.patch.object(deadline, "_clock", lambda: now[0]):
+        with deadline.until(130):
+            assert deadline.remaining() == 30
+            assert deadline.cap(15) == 15
+            assert deadline.cap(60) == 30
+            assert deadline.expired() is False
+            with deadline.until(110):
+                assert deadline.remaining() == 10
+            assert deadline.remaining() == 30
+            now[0] = 130
+            assert deadline.expired() is True
+            expect_timeout(deadline.check)
+            expect_timeout(lambda: deadline.cap(15))
+        assert deadline.remaining() is None
+
+
+def test_deadline_never_hands_on_a_negative_timeout_when_the_clock_crosses_the_deadline_between_reads():
+    """cap() and _cut() never hand on a timeout of 0 or less when the deadline passes between two clock reads."""
+    from agent_loop import deadline
+    import itertools
+
+    def run(fn):
+        try:
+            return ("value", fn())
+        except deadline.AttemptTimeout:
+            return ("timeout", None)
+
+    reads = itertools.chain([129.999, 130.001], itertools.repeat(130.001))
+    with mock.patch.object(deadline, "_clock", lambda: next(reads)), deadline.until(130):
+        kind, value = run(lambda: deadline.cap(15))
+        if kind == "timeout":
+            pass
+        else:
+            assert value > 0
+
+    reads = itertools.chain([129.999, 130.001], itertools.repeat(130.001))
+    got = []
+    with mock.patch.object(deadline, "_clock", lambda: next(reads)), deadline.until(130):
+        kind, _ = run(lambda: deadline._cut(lambda timeout: got.append(timeout) or "ok", 5))
+        if kind == "timeout":
+            assert got == []
+        else:
+            assert all(value > 0 for value in got)
+
+
+def test_deadline_transport_refuses_a_request_after_the_deadline():
+    import httpx
+
+    from agent_loop import deadline
+
+    url = "http://127.0.0.1:9/x"
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        return httpx.Response(200, content=b"ok")
+
+    now = [100.0]
+    transport = deadline.DeadlineTransport(httpx.MockTransport(handler))
+    with mock.patch.object(deadline, "_clock", lambda: now[0]):
+        with deadline.until(99):
+            with httpx.Client(transport=transport, timeout=5) as client:
+                try:
+                    client.get(url)
+                except deadline.AttemptTimeout:
+                    pass
+                else:
+                    assert False, "client.get did not raise AttemptTimeout"
+    assert seen == []
+
+
+def test_deadline_transport_lowers_request_timeouts_to_the_time_left():
+    import httpx
+    from agent_loop import deadline
+
+    url = "http://127.0.0.1:9/x"
+    cases = [
+        (600, 130, 30),
+        (None, 130, 30),
+        (5, 130, 5),
+        (3_000_000.0, 130, 30),
+        (600, None, 600),
+        (None, None, None),
+    ]
+    for client_timeout, deadline_at, expected in cases:
+        now = [100.0]
+        seen = []
+
+        def handler(request):
+            seen.append(dict(request.extensions["timeout"]))
+            return httpx.Response(200, content=b"ok")
+
+        inner = httpx.MockTransport(handler)
+        with mock.patch.object(deadline, "_clock", lambda: now[0]):
+            transport = deadline.DeadlineTransport(inner)
+            client = httpx.Client(transport=transport, timeout=httpx.Timeout(client_timeout))
+            with client:
+                with deadline.until(deadline_at):
+                    response = client.get(url)
+                    body = response.read()
+        assert body == b"ok", (client_timeout, deadline_at, body)
+        assert len(seen) == 1, (client_timeout, deadline_at, seen)
+        for key in ("connect", "read", "write", "pool"):
+            assert seen[0][key] == expected, (client_timeout, deadline_at, key, seen[0])
+
+
+def test_deadline_transport_cuts_a_streamed_reply_between_chunks():
+    import httpx
+    from agent_loop import deadline
+
+    url = "http://127.0.0.1:9/x"
+    now = [100.0]
+
+    class Chunks(httpx.SyncByteStream):
+        def __init__(self):
+            self.closed = False
+
+        def __iter__(self):
+            yield b"a"
+            now[0] = 130.0
+            yield b"b"
+            yield b"c"
+
+        def close(self):
+            self.closed = True
+
+    chunks = Chunks()
+
+    def handler(request):
+        return httpx.Response(200, stream=chunks)
+
+    inner = httpx.MockTransport(handler)
+    collected = []
+    with mock.patch.object(deadline, "_clock", lambda: now[0]):
+        transport = deadline.DeadlineTransport(inner)
+        client = httpx.Client(transport=transport, timeout=5)
+        with client:
+            try:
+                with deadline.until(130):
+                    with client.stream("GET", url) as resp:
+                        for chunk in resp.iter_raw():
+                            collected.append(chunk)
+            except deadline.AttemptTimeout:
+                pass
+            else:
+                assert False, "client.stream did not raise AttemptTimeout"
+    assert collected == [b"a"], collected
+    assert chunks.closed is True
+
+
+def test_llm_call_does_not_retry_once_the_attempt_is_past_its_deadline():
+    from agent_loop import deadline, trace
+
+    now = [100.0]
+    with mock.patch.object(deadline, "_clock", lambda: now[0]):
+
+        class ExplodingModel:
+            def __init__(self):
+                self.calls = 0
+
+            def invoke(self, prompt):
+                self.calls += 1
+                now[0] = 200.0
+                raise _ServerError("boom", 500)
+
+        model, events = ExplodingModel(), []
+        with mock.patch.object(trace, "RETRY_WAIT", 0), \
+                mock.patch.object(trace, "emit", lambda event, **kw: events.append(event)):
+            with deadline.until(150):
+                try:
+                    trace.llm_call("worker", model, "prompt")
+                except deadline.AttemptTimeout:
+                    pass
+                else:
+                    assert False, "llm_call retried once the attempt was past its deadline"
+        assert model.calls == 1, model.calls
+        assert events == ["llm_start", "llm_error"], events  # no retry announced, and the error is recorded
+
+        once = _FlakyLLM([_ServerError("boom", 500)])  # no deadline: the one retry still happens
+        with mock.patch.object(trace, "RETRY_WAIT", 0):
+            assert trace.llm_call("worker", once, "prompt").content == "fine"
+        assert once.calls == 2, once.calls
+
+
+def test_a_run_stops_at_the_next_step_once_the_attempt_is_past_its_deadline():
+    import contextlib
+    import io
+
+    from agent_loop import deadline
+
+    now = [100.0]
+    with mock.patch.object(deadline, "_clock", lambda: now[0]):
+        worker, reviewer = install()
+
+        def lead(prompt):
+            now[0] = 200.0
+            return "1. Do it"
+
+        agent_nodes.MODELS["lead"] = PromptLLM(lead)
+        with deadline.until(150):
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    cli.run(
+                        "is_palindrome",
+                        tests=checks.TESTS,
+                        thread="deadline-boundary",
+                        resume_with="stop",
+                    )
+            except deadline.AttemptTimeout:
+                pass
+            else:
+                assert False, "the run went on past its deadline"
+        assert worker.calls == 0, worker.calls
+
+        install()
+        result = cli.run(
+            "is_palindrome",
+            tests=checks.TESTS,
+            thread="deadline-none",
+            resume_with="stop",
+        )
+        assert result["approved"] is True, result
+
+
+def test_models_send_their_requests_through_the_deadline_transport():
+    from agent_loop import config, deadline
+
+    now = [100.0]
+    # a closed port: if the transport were not wired in, the request would fail fast and reach no model
+    closed_port = {"OLLAMA_HOST": "http://127.0.0.1:9"}
+    with mock.patch.object(deadline, "_clock", lambda: now[0]), mock.patch.dict(os.environ, closed_port):
+        for spec in ("ollama:qwen3:8b", "openai:m@http://127.0.0.1:9/v1"):
+            llm = config.make_llm(spec)
+            with deadline.until(99):
+                try:
+                    with mock.patch("time.sleep"):
+                        llm.invoke("hi")
+                except Exception as exc:
+                    # the transport raises AttemptTimeout, but the clients may wrap it
+                    seen = set()
+                    current = exc
+                    while current is not None and id(current) not in seen:
+                        seen.add(id(current))
+                        if isinstance(current, deadline.AttemptTimeout):
+                            break
+                        current = current.__cause__ or current.__context__
+                    else:
+                        assert False, f"{spec}: no AttemptTimeout in the chain: {exc!r}"
+                else:
+                    assert False, f"{spec}: no AttemptTimeout"
+
+
+def test_sandbox_waits_are_cut_to_the_time_left():
+    from agent_loop import deadline
+
+    now = [100.0]
+    for index, (name, at) in enumerate([("no deadline", None), ("5 s left", 105)]):
+        with mock.patch.object(deadline, "_clock", lambda: now[0]):
+            with deadline.until(at):
+                want_execute = checks.TEST_TIMEOUT if at is None else min(checks.TEST_TIMEOUT, 5)
+                seen = []
+
+                def fake_run(cmd, **kw):
+                    seen.append(kw["timeout"])
+                    return SimpleNamespace(returncode=0, stdout="ALL TESTS PASSED", stderr="")
+
+                with _docker_mode():
+                    with mock.patch.object(checks.subprocess, "run", fake_run):
+                        checks._execute("print(1)")
+                assert seen == [want_execute], f"{name}: execute timeouts {seen}"
+
+                seen = []
+                with mock.patch.object(checks, "SANDBOX", "local"):
+                    with mock.patch.object(checks.subprocess, "run", fake_run):
+                        checks._execute("print(1)")
+                assert seen == [want_execute], f"{name}: local mode execute timeouts {seen}"
+
+                def boom(code, *args, **kw):
+                    raise subprocess.TimeoutExpired("docker", 5)
+
+                with _docker_mode():
+                    with mock.patch.object(checks, "_execute", boom):
+                        assert checks.run_tests("x = 1", ["assert x == 1"]) == (False, "timeout after 5s"), name
+
+                ws = _SCRATCH / "deadline-sandbox" / str(index)
+                ws.mkdir(parents=True, exist_ok=True)
+                seen = []
+
+                def fake_image_run(cmd, **kw):
+                    seen.append((cmd[:2], kw.get("timeout")))
+                    if list(cmd[:2]) == ["docker", "image"]:
+                        return SimpleNamespace(returncode=1, stdout="", stderr="no such image")
+                    if list(cmd[:2]) == ["docker", "run"]:
+                        return SimpleNamespace(returncode=0, stdout="3 passed", stderr="")
+                    return SimpleNamespace(returncode=0, stdout="built", stderr="")
+
+                with _docker_mode():
+                    with mock.patch.object(sandbox.subprocess, "run", fake_image_run):
+                        sandbox.run_project_tests(ws, "pytest", [])
+
+                want_build = sandbox.BUILD_TIMEOUT if at is None else 5
+                want_run = checks.CONFIG["project_test_timeout"] if at is None else 5
+                builds = [timeout for cmd, timeout in seen if list(cmd) == ["docker", "build"]]
+                runs = [timeout for cmd, timeout in seen if list(cmd) == ["docker", "run"]]
+                assert builds and all(t == want_build for t in builds), f"{name}: builds {seen}"
+                assert runs and all(t == want_run for t in runs), f"{name}: runs {seen}"
+
+
+def test_escalation_server_start_wait_is_cut_to_the_time_left():
+    from agent_loop import deadline, server as server_mod
+
+    now = [100.0]
+    srv_now = [0.0]
+    server = server_mod.EscalationServer(
+        launch=lambda argv, log: _FakeProc(),
+        stop=lambda proc: None,
+        answers=lambda url: False,
+        port_open=lambda url: False,
+        sleep=lambda s: srv_now.__setitem__(0, srv_now[0] + s),
+        clock=lambda: srv_now[0],
+        register=lambda f: None,
+        log_path=_SCRATCH / "escalation-server.log",
+    )
+    spec = {"start": ["x"], "ready_timeout": 30}
+    with mock.patch.object(deadline, "_clock", lambda: now[0]):
+        with deadline.until(103):
+            try:
+                server.ensure_up("openai:m@http://127.0.0.1:1/v1", spec)
+            except server_mod.InfrastructureError as exc:
+                assert "within 3 s" in str(exc), str(exc)
+            else:
+                assert False, "no InfrastructureError"
+            assert srv_now[0] < 4, srv_now[0]
+            srv_now[0] = 0.0
+        try:
+            server.ensure_up("openai:m@http://127.0.0.1:1/v1", spec)
+        except server_mod.InfrastructureError as exc:
+            assert "within 30 s" in str(exc), str(exc)
+        else:
+            assert False, "no InfrastructureError"
+
+
 def test_project_hard_gate_survives_an_approving_reviewer():
     import pathlib, tempfile
     root = pathlib.Path(tempfile.mkdtemp())
@@ -6628,7 +6993,7 @@ def test_openai_client_ignores_proxies_from_the_environment():
         if os.environ.get("AGENT_LOOP_REQUIRE_OPENAI") == "1":
             raise AssertionError("langchain-openai must be installed when AGENT_LOOP_REQUIRE_OPENAI=1") from exc
         raise unittest.SkipTest("langchain-openai not installed")
-    from agent_loop import config
+    from agent_loop import config, deadline
     proxy = "http://10.9.9.9:3128"
     env = {k: proxy for k in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "OPENAI_PROXY")}
     with mock.patch.dict(os.environ, env):
@@ -6636,6 +7001,10 @@ def test_openai_client_ignores_proxies_from_the_environment():
     url = httpx.URL("http://127.0.0.1:8080/v1")
     for client in (llm.root_client._client, llm.root_async_client._client):
         transport = client._transport_for_url(url)
+        # the deadline wrapper sends through a plain HTTPTransport;
+        # a proxy from the environment would be mounted ahead of it
+        if isinstance(transport, deadline.DeadlineTransport):
+            transport = transport._inner
         assert hasattr(transport, "_pool"), "httpx changed its internals: update this check"
         assert getattr(transport._pool, "_proxy_url", None) is None, "a proxy would receive the prompts"
 
@@ -6644,7 +7013,7 @@ def test_ollama_client_ignores_proxies_from_the_environment():
     """Prompts and code go to the local Ollama and nowhere else, even when the shell sets a proxy.
     Fails on a client built without trust_env=False: httpx then picks the proxy up from the environment."""
     import httpx
-    from agent_loop import config
+    from agent_loop import config, deadline
     proxy = "http://10.9.9.9:3128"
     env = {k: proxy for k in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy")}
     with mock.patch.dict(os.environ, env):
@@ -6654,6 +7023,10 @@ def test_ollama_client_ignores_proxies_from_the_environment():
     url = httpx.URL("http://127.0.0.1:11434")
     for client in (llm._client._client, llm._async_client._client):
         transport = client._transport_for_url(url)
+        # the deadline wrapper sends through a plain HTTPTransport;
+        # a proxy from the environment would be mounted ahead of it
+        if isinstance(transport, deadline.DeadlineTransport):
+            transport = transport._inner
         assert hasattr(transport, "_pool"), "httpx changed its internals: update this check"
         assert getattr(transport._pool, "_proxy_url", None) is None, "a proxy would receive the prompts"
 
@@ -6729,20 +7102,683 @@ def test_preflight_stops_before_a_run_when_an_openai_server_is_down():
             evals.preflight()  # all up: passes
 
 
-if __name__ == "__main__":
-    tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
-    passed = 0
-    skipped = 0
-    for fn in tests:
+def test_deadline_network_calls_get_at_most_the_time_left():
+    from agent_loop import deadline
+
+    seen = []
+
+    class Stream:
+        def read(self, max_bytes, timeout=None):
+            seen.append(("read", timeout))
+            return b"x"
+
+        def write(self, buffer, timeout=None):
+            seen.append(("write", timeout))
+
+        def close(self):
+            seen.append(("close", None))
+
+        def start_tls(self, ssl_context, server_hostname=None, timeout=None):
+            seen.append(("tls", timeout))
+            return self
+
+        def get_extra_info(self, info):
+            return info
+
+    class Backend:
+        def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+            seen.append(("connect", timeout))
+            return Stream()
+
+        def connect_unix_socket(self, path, timeout=None, socket_options=None):
+            seen.append(("unix", timeout))
+            return Stream()
+
+        def sleep(self, seconds):
+            seen.append(("sleep", seconds))
+
+    def calls(backend):
+        stream = backend.connect_tcp("h", 1, timeout=60)
+        stream.read(10, timeout=60)
+        stream.read(10, timeout=None)
+        stream.write(b"a", timeout=60)
+        stream.start_tls(None, "h", timeout=60).read(1, timeout=60)
+        backend.connect_unix_socket("p", timeout=60)
+        backend.sleep(7)
+        return stream.get_extra_info("x")
+
+    now = [100.0]
+    with mock.patch.object(deadline, "_clock", lambda: now[0]):
+        with deadline.until(130):
+            assert calls(deadline._DeadlineBackend(Backend())) == "x"
+            assert seen == [("connect", 30), ("read", 30), ("read", 30), ("write", 30), ("tls", 30), ("read", 30),
+                            ("unix", 30), ("sleep", 7)], seen
+            seen.clear()
+            now[0] = 129.0  # a later read gets only what is left then
+            deadline._DeadlineBackend(Backend()).connect_tcp("h", 1, timeout=60).read(1, timeout=60)
+            assert seen == [("connect", 1), ("read", 1)], seen
+            seen.clear()
+            now[0] = 130.0  # past the deadline: AttemptTimeout, and nothing reaches the socket
+            stream = deadline._DeadlineStreamOfSocket(Stream())
+            for call in (lambda: stream.read(1, timeout=60), lambda: stream.write(b"a", timeout=60),
+                         lambda: deadline._DeadlineBackend(Backend()).connect_tcp("h", 1, timeout=60)):
+                try:
+                    call()
+                except deadline.AttemptTimeout:
+                    pass
+                else:
+                    assert False, "no AttemptTimeout past the deadline"
+            assert seen == [], seen
+        seen.clear()
+        with deadline.until(None):  # no deadline: the timeouts pass through as they are
+            calls(deadline._DeadlineBackend(Backend()))
+        assert seen == [("connect", 60), ("read", 60), ("read", None), ("write", 60), ("tls", 60), ("read", 60),
+                        ("unix", 60), ("sleep", 7)], seen
+
+
+def test_deadline_transport_cuts_a_reply_that_stalls_midway_at_the_deadline():
+    """The attempt has 30 s left when the reply starts; the clock then moves to 0.1 s before the deadline and
+    the server stalls. A read timeout set once per request would wait the full 30 s (here: until the server
+    gives up and closes); read by read it gets 0.1 s."""
+    import socket
+    import threading
+    import httpx
+    from agent_loop import deadline
+
+    now = [100.0]
+    release = threading.Event()
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    port = listener.getsockname()[1]
+
+    def serve():
+        conn, _ = listener.accept()
+        with conn:
+            conn.settimeout(20)
+            try:
+                conn.recv(65536)
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n")
+                now[0] = 129.9
+                conn.sendall(b"a" * 10)
+                release.wait(20)  # stall; a client that waits for the old, longer limit sees this close instead
+            except OSError:
+                pass
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    outcome = None
+    try:
+        with mock.patch.object(deadline, "_clock", lambda: now[0]):
+            transport = deadline.DeadlineTransport()
+            with httpx.Client(transport=transport, timeout=60, trust_env=False) as client:
+                with deadline.until(130):
+                    try:
+                        client.get(f"http://127.0.0.1:{port}/x")
+                    except (deadline.AttemptTimeout, httpx.TimeoutException) as exc:
+                        outcome = type(exc).__name__
+                    except Exception as exc:
+                        outcome = f"other: {type(exc).__name__}: {exc}"
+    finally:
+        release.set()
+        thread.join(10)
+        listener.close()
+    assert outcome == "AttemptTimeout", outcome
+
+
+def test_deadline_far_away_still_lets_a_request_through():
+    """A deadline far in the future must not reach a socket timeout: on Windows settimeout raises
+    OverflowError for any value above about 2,147,483 s."""
+    import http.server
+    import threading
+    import httpx
+    from agent_loop import deadline
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = b"far away"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, fmt, *args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    bodies, passed = [], []
+    try:
+        with deadline.until(deadline._clock() + 1000 * 3600):
+            with httpx.Client(trust_env=False, timeout=None, transport=deadline.DeadlineTransport()) as client:
+                bodies.append(client.get(f"http://127.0.0.1:{server.server_port}/x").content)
+            deadline._cut(lambda timeout: passed.append(timeout), None)
+    finally:
+        server.shutdown()
+        thread.join(10)
+        server.server_close()
+    assert bodies == [b"far away"], bodies
+    assert passed == [deadline._MAX_WAIT], passed
+
+
+def test_deadline_far_away_leaves_a_socket_timeout_as_it_is():
+    """A timeout becomes AttemptTimeout only when the value the call got was the time left on the
+    deadline: with a far-off deadline the call is cut to _MAX_WAIT instead, so its timeout stays
+    a plain httpcore timeout."""
+    import httpcore
+    from agent_loop import deadline
+
+    now = [100.0]
+    seen = []
+
+    def slow(timeout):
+        seen.append(timeout)
+        raise httpcore.ReadTimeout("slow")
+
+    with mock.patch.object(deadline, "_clock", lambda: now[0]):
+        with deadline.until(deadline._clock() + 1000 * 3600):
+            try:
+                deadline._cut(slow, None)
+            except httpcore.ReadTimeout:
+                pass
+            else:
+                assert False, "expected httpcore.ReadTimeout, not AttemptTimeout"
+            assert seen == [deadline._MAX_WAIT], seen
+        with deadline.until(deadline._clock() + 2):
+            try:
+                deadline._cut(slow, None)
+            except deadline.AttemptTimeout:
+                pass
+            else:
+                assert False, "expected deadline.AttemptTimeout with the deadline 2 s away"
+
+
+def test_deadline_far_away_caps_the_timeouts_a_transport_gets():
+    """The cap in DeadlineTransport.handle_request: an inner transport must never be handed a
+    timeout above _MAX_WAIT, even when the deadline is far away."""
+    import httpx
+    from agent_loop import deadline
+
+    class Recorder(httpx.BaseTransport):
+        def __init__(self):
+            self.seen = []
+
+        def handle_request(self, request):
+            self.seen.append(dict(request.extensions["timeout"]))
+            return httpx.Response(200, content=b"ok")
+
+    first, second, third = Recorder(), Recorder(), Recorder()
+    with deadline.until(deadline._clock() + 1000 * 3600):
+        with httpx.Client(trust_env=False, timeout=None, transport=deadline.DeadlineTransport(first)) as client:
+            client.get("http://127.0.0.1:9/x")
+        with httpx.Client(trust_env=False, timeout=5.0, transport=deadline.DeadlineTransport(second)) as client:
+            client.get("http://127.0.0.1:9/x")
+        with httpx.Client(trust_env=False, timeout=3_000_000.0, transport=deadline.DeadlineTransport(third)) as client:
+            client.get("http://127.0.0.1:9/x")
+    assert first.seen == [{"connect": deadline._MAX_WAIT, "read": deadline._MAX_WAIT,
+                           "write": deadline._MAX_WAIT, "pool": deadline._MAX_WAIT}], first.seen
+    assert second.seen == [{"connect": 5.0, "read": 5.0, "write": 5.0, "pool": 5.0}], second.seen
+    assert third.seen == [{"connect": deadline._MAX_WAIT, "read": deadline._MAX_WAIT,
+                           "write": deadline._MAX_WAIT, "pool": deadline._MAX_WAIT}], third.seen
+
+
+def test_deadline_far_away_caps_a_large_timeout_the_caller_gave():
+    """A timeout the caller gave above the cap is cut to _MAX_WAIT, and a call that times out on
+    the cut value keeps its plain httpcore timeout."""
+    import httpcore
+    from agent_loop import deadline
+
+    seen = []
+
+    def call(timeout):
+        seen.append(timeout)
+
+    def call2(timeout):
+        seen.append(timeout)
+        raise httpcore.ReadTimeout("slow")
+
+    deadline._cut(call, 3_000_000.0)  # no deadline set: the caller's timeout goes through as it is
+    assert seen == [3_000_000.0], seen
+    seen.clear()
+
+    with deadline.until(deadline._clock() + 1000 * 3600):
+        deadline._cut(call, 3_000_000.0)
+        assert seen == [deadline._MAX_WAIT], seen
         try:
-            fn()
-        except unittest.SkipTest as exc:
-            print(f"{fn.__name__}: skipped ({exc})")
-            skipped += 1
-            continue
-        print(f"{fn.__name__}: ok")
-        passed += 1
-    summary = f"{passed} offline checks passed"
-    if skipped:
-        summary += f", {skipped} skipped"
-    print(summary)
+            deadline._cut(call2, 3_000_000.0)
+        except httpcore.ReadTimeout:
+            pass
+        else:
+            assert False, "expected httpcore.ReadTimeout, not AttemptTimeout"
+
+
+def test_deadline_transport_fails_loudly_when_httpx_has_no_pool_backend_to_wrap():
+    import httpx
+    from agent_loop import deadline
+
+    with mock.patch.object(httpx.HTTPTransport, "__init__", lambda self, *a, **k: None):
+        try:
+            deadline.DeadlineTransport()
+        except AttributeError:
+            pass
+        else:
+            assert False, "the transport was made with no way to cut socket reads"
+    inner = httpx.MockTransport(lambda request: httpx.Response(200))  # a transport passed in is left alone
+    assert deadline.DeadlineTransport(inner)._inner is inner
+
+
+def _escalation_server_for_deadline(launched, stopped, srv_now, answers=False):
+    from agent_loop import server as server_mod
+
+    def launch(argv, log):
+        launched.append(argv)
+        return _FakeProc()
+
+    return server_mod.EscalationServer(
+        launch=launch, stop=lambda proc: stopped.append(proc), answers=lambda url: answers,
+        port_open=lambda url: False, sleep=lambda s: srv_now.__setitem__(0, srv_now[0] + s),
+        clock=lambda: srv_now[0], register=lambda f: None, log_path=_SCRATCH / "escalation-server.log")
+
+
+def test_escalation_server_is_not_launched_past_the_deadline_and_what_a_dead_one_left_is_stopped():
+    from agent_loop import deadline
+
+    for name, start in (("past the deadline from the start", 100.0), ("the stop uses up the time left", 90.0)):
+        now = [start]
+        launched, stopped = [], []
+        server = _escalation_server_for_deadline(launched, stopped, [0.0])
+        server._stop = lambda proc: (stopped.append(proc), now.__setitem__(0, now[0] + 10))
+        server.proc = old = _FakeProc(code=1)  # an old server of ours that died
+        with mock.patch.object(deadline, "_clock", lambda: now[0]), deadline.until(100):
+            try:
+                server.ensure_up("openai:m@http://127.0.0.1:1/v1", {"start": ["x"], "ready_timeout": 30})
+            except deadline.AttemptTimeout:
+                pass
+            else:
+                assert False, (name, "no AttemptTimeout")
+        assert launched == [] and stopped == [old] and server.proc is None, (name, launched, stopped, server.proc)
+
+
+def test_escalation_server_ready_wait_does_not_sleep_past_its_end():
+    from agent_loop.server import InfrastructureError
+    slept = [0.0]
+    server = _escalation_server_for_deadline([], [], slept)
+    try:
+        server.ensure_up("openai:m@http://127.0.0.1:1/v1", {"start": ["x"], "ready_timeout": 2.5})
+    except InfrastructureError:
+        pass
+    else:
+        assert False, "no InfrastructureError"
+    assert slept[0] == 2.5, slept
+
+
+def test_a_socket_timeout_is_an_attempt_timeout_only_when_the_deadline_set_it():
+    import httpcore
+    from agent_loop import deadline
+
+    class Dead:  # every call times out, a moment before the deadline by our clock
+        def connect_tcp(self, *a, **k):
+            raise httpcore.ConnectTimeout("t")
+
+        def read(self, *a, **k):
+            raise httpcore.ReadTimeout("t")
+
+        def write(self, *a, **k):
+            raise httpcore.WriteTimeout("t")
+
+    stream, backend = deadline._DeadlineStreamOfSocket(Dead()), deadline._DeadlineBackend(Dead())
+    calls = {"connect": lambda s: backend.connect_tcp("h", 1, timeout=s), "read": lambda s: stream.read(1, timeout=s),
+             "write": lambda s: stream.write(b"a", timeout=s)}
+    with mock.patch.object(deadline, "_clock", lambda: 100.0):
+        for at, timeout, want in ((130, 60, deadline.AttemptTimeout), (130, None, deadline.AttemptTimeout),
+                                  (130, 5, httpcore.TimeoutException), (None, 60, httpcore.TimeoutException)):
+            for name, call in calls.items():
+                with deadline.until(at):
+                    try:
+                        call(timeout)
+                    except (deadline.AttemptTimeout, httpcore.TimeoutException) as exc:
+                        assert isinstance(exc, want), (name, at, timeout, type(exc).__name__)
+                    else:
+                        assert False, (name, "no timeout")
+
+
+def test_escalation_server_started_in_an_attempt_is_stopped_when_the_deadline_passes_during_the_launch():
+    from agent_loop import deadline
+
+    now = [100.0]
+    launched, stopped = [], []
+    server = _escalation_server_for_deadline(launched, stopped, [0.0])
+    spec = {"start": ["x"], "ready_timeout": 30}
+
+    def slow_launch(argv, log):
+        launched.append(argv)
+        now[0] = 111.0  # the launch used up the attempt's time
+        return _FakeProc()
+
+    server._launch = slow_launch
+    with mock.patch.object(deadline, "_clock", lambda: now[0]), deadline.until(110):
+        try:
+            server.ensure_up("openai:m@http://127.0.0.1:1/v1", spec)
+        except deadline.AttemptTimeout:
+            pass
+        else:
+            assert False, "no AttemptTimeout"
+    assert len(launched) == 1 and len(stopped) == 1 and server.proc is None, (launched, stopped, server.proc)
+    # a later attempt can start it again
+    server._launch = lambda argv, log: (launched.append(argv), _FakeProc())[1]
+    server._answers = lambda url: len(launched) >= 2
+    server.ensure_up("openai:m@http://127.0.0.1:1/v1", spec)
+    assert len(launched) == 2 and server.proc is not None
+
+
+def test_escalation_server_somebody_else_started_is_not_stopped_past_the_deadline():
+    from agent_loop import deadline
+
+    now = [100.0]
+    launched, stopped = [], []
+    server = _escalation_server_for_deadline(launched, stopped, [0.0], answers=True)
+    with mock.patch.object(deadline, "_clock", lambda: now[0]), deadline.until(100):
+        server.ensure_up("openai:m@http://127.0.0.1:1/v1", {"start": ["x"], "ready_timeout": 30})
+    assert launched == [] and stopped == [] and server.proc is None
+
+
+def test_project_test_limit_is_taken_after_the_self_check_and_the_image_build():
+    from agent_loop import deadline
+
+    for advance, want in ((3.0, 2), (6.0, None)):  # 5 s left at the start; the build uses 3 s, or all of it
+        now = [100.0]
+        seen = []
+
+        def fake_run(cmd, **kw):
+            seen.append((list(cmd[:2]), kw.get("timeout")))
+            if list(cmd[:2]) == ["docker", "image"]:
+                return SimpleNamespace(returncode=1, stdout="", stderr="no such image")
+            if list(cmd[:2]) == ["docker", "build"]:
+                now[0] += advance
+            return SimpleNamespace(returncode=0, stdout="3 passed", stderr="")
+
+        ws = _SCRATCH / "deadline-sandbox-late" / str(advance)
+        ws.mkdir(parents=True, exist_ok=True)
+        with mock.patch.object(deadline, "_clock", lambda: now[0]), deadline.until(105), _docker_mode():
+            with mock.patch.object(sandbox.subprocess, "run", fake_run):
+                if want is None:
+                    try:
+                        sandbox.run_project_tests(ws, "pytest", [])
+                    except deadline.AttemptTimeout:
+                        pass
+                    else:
+                        assert False, "the tests ran with no time left"
+                else:
+                    sandbox.run_project_tests(ws, "pytest", [])
+        runs = [timeout for cmd, timeout in seen if cmd == ["docker", "run"]]
+        assert runs == ([want] if want else []), (advance, seen)
+
+
+def test_llm_retry_wait_is_cut_at_the_deadline_and_makes_no_second_call():
+    from agent_loop import deadline, trace
+
+    now = [100.0]
+    slept, events = [], []
+
+    def fake_sleep(seconds):
+        slept.append(seconds)
+        now[0] += seconds
+
+    once = _FlakyLLM([_ServerError("boom", 500)])
+    with mock.patch.object(deadline, "_clock", lambda: now[0]), mock.patch.object(trace.time, "sleep", fake_sleep), \
+            mock.patch.object(trace, "emit", lambda event, **kw: events.append(event)):
+        with deadline.until(102):
+            try:
+                trace.llm_call("worker", once, "prompt")
+            except deadline.AttemptTimeout:
+                pass
+            else:
+                assert False, "no AttemptTimeout"
+    assert slept == [2] and once.calls == 1, (slept, once.calls)
+    assert events == ["llm_start", "llm_retry", "llm_error"], events  # the trace shows how the call ended
+
+
+def test_llm_retry_event_records_the_wait_actually_slept():
+    """The wait recorded in the llm_retry event is the number of seconds actually passed to time.sleep."""
+    from agent_loop import deadline, trace
+
+    for until in (102, None):
+        now = [100.0]
+        slept, events = [], []
+
+        def fake_sleep(seconds):
+            slept.append(seconds)
+            now[0] += seconds
+
+        once = _FlakyLLM([_ServerError("boom", 500)])
+        with mock.patch.object(deadline, "_clock", lambda: now[0]), mock.patch.object(trace.time, "sleep", fake_sleep), \
+                mock.patch.object(trace, "emit", lambda event, **kw: events.append((event, kw))):
+            with deadline.until(until):
+                try:
+                    trace.llm_call("worker", once, "prompt")
+                except deadline.AttemptTimeout:
+                    pass
+        assert len(slept) == 1, slept
+        waits = [kw["wait"] for event, kw in events if event == "llm_retry"]
+        assert len(waits) == 1, events
+        assert waits[0] == slept[0], (waits[0], slept[0])
+        assert slept == ([2] if until == 102 else [trace.RETRY_WAIT]), slept
+
+
+def test_an_llm_call_whose_deadline_passes_right_before_the_retry_wait_is_still_recorded():
+    from agent_loop import deadline, trace
+    reads, events, slept = iter([101.9]), [], []  # before the deadline at the first look, past it from then on
+    spent = trace.start_count()
+    once = _FlakyLLM([_ServerError("boom", 500)])
+    with mock.patch.object(deadline, "_clock", lambda: next(reads, 102.1)), \
+            mock.patch.object(trace.time, "sleep", slept.append), \
+            mock.patch.object(trace, "emit", lambda event, **kw: events.append(event)), deadline.until(102):
+        try:
+            trace.llm_call("escalation", once, "prompt")
+        except deadline.AttemptTimeout:
+            pass
+        else:
+            assert False, "no AttemptTimeout"
+    assert once.calls == 1 and slept == [0.0], (once.calls, slept)
+    assert events[-1] == "llm_error" and spent.get("escalate", {}).get("calls") == 1, (events, spent)
+
+
+def _server_that_passes_the_deadline(now, head, late):
+    """A server on 127.0.0.1: sends `head`, moves the fake clock past the deadline, sends 10 more bytes, then holds
+    the connection until `release` is set. Returns (port, release, close)."""
+    import socket
+    import threading
+    release, listener = threading.Event(), socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+
+    def serve():
+        conn, _ = listener.accept()
+        with conn:
+            conn.settimeout(20)
+            try:
+                conn.recv(65536)
+                conn.sendall(head)
+                now[0] = late
+                conn.sendall(b"a" * 10)
+                release.wait(20)
+            except OSError:
+                pass
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+
+    def close():
+        release.set()
+        thread.join(10)
+        listener.close()
+    return listener.getsockname()[1], close
+
+
+_NO_PROXY_ENV = ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy")
+
+
+def test_an_arxiv_reply_that_trickles_in_is_cut_at_the_deadline():
+    import httpx
+    from agent_loop import deadline
+    now, outcome = [100.0], None
+    port, close = _server_that_passes_the_deadline(now, b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n", 131.0)
+    try:
+        with mock.patch.dict(os.environ), mock.patch.object(deadline, "_clock", lambda: now[0]), \
+                mock.patch.object(research, "ARXIV_API", f"http://127.0.0.1:{port}/q"), deadline.until(130):
+            for name in _NO_PROXY_ENV:
+                os.environ.pop(name, None)
+            try:
+                research.fetch_papers("q", 1)
+            except (deadline.AttemptTimeout, httpx.HTTPError) as exc:
+                outcome = type(exc).__name__
+    finally:
+        close()
+    assert outcome == "AttemptTimeout", outcome
+
+
+def test_the_arxiv_client_keeps_the_proxies_of_the_environment_and_cuts_every_connection():
+    from agent_loop import deadline
+    with mock.patch.dict(os.environ):
+        for name in _NO_PROXY_ENV:
+            os.environ.pop(name, None)
+        with research._client() as plain:
+            assert isinstance(plain._transport._pool._network_backend, deadline._DeadlineBackend)
+            assert plain.follow_redirects and plain.timeout.read == research.FETCH_TIMEOUT
+        os.environ["HTTPS_PROXY"] = "http://10.9.9.9:3128"
+        with research._client() as client:
+            import httpx
+            via = client._transport_for_url(httpx.URL(research.ARXIV_API))
+            assert via is not client._transport and via._pool._proxy_url.host == b"10.9.9.9"
+            assert isinstance(via._pool._network_backend, deadline._DeadlineBackend)
+
+
+def test_a_retry_after_header_is_dropped_only_while_a_deadline_is_set():
+    """The openai client sleeps for as long as that header says (up to two minutes), past any deadline."""
+    import httpx
+    from agent_loop import deadline
+    headers = {"Retry-After": "60", "retry-after-ms": "60000", "x-kept": "1"}
+    inner = httpx.MockTransport(lambda request: httpx.Response(503, headers=headers, content=b"busy"))
+    with mock.patch.object(deadline, "_clock", lambda: 100.0):
+        for at, want in ((130, False), (None, True)):
+            with deadline.until(at), httpx.Client(transport=deadline.DeadlineTransport(inner)) as client:
+                got = client.get("http://127.0.0.1:9/x")
+            assert got.status_code == 503 and got.content == b"busy" and got.headers["x-kept"] == "1", (at, got)
+            assert ("retry-after" in got.headers, "retry-after-ms" in got.headers) == (want, want), (at, got.headers)
+
+
+def test_a_timeout_equal_to_the_time_left_counts_as_the_deadline():
+    """The request's own timeouts are lowered to the time left, so on a coarse clock both can be the same number."""
+    import httpcore
+    from agent_loop import deadline
+
+    class Dead:
+        def read(self, *a, **k):
+            raise httpcore.ReadTimeout("t")
+    with mock.patch.object(deadline, "_clock", lambda: 100.0), deadline.until(130):
+        try:
+            deadline._DeadlineStreamOfSocket(Dead()).read(1, timeout=30.0)
+        except deadline.AttemptTimeout:
+            pass
+        else:
+            assert False, "no AttemptTimeout"
+
+
+def test_the_model_client_reads_nothing_from_the_environment():
+    import httpx
+    from agent_loop import deadline
+    seen, real = [], httpx.HTTPTransport.__init__
+
+    def init(self, *args, **kwargs):
+        seen.append(kwargs.get("trust_env"))
+        real(self, *args, **kwargs)
+    with mock.patch.object(httpx.HTTPTransport, "__init__", init):
+        deadline.DeadlineTransport()
+    assert seen == [False], seen
+
+
+def test_the_ready_wait_ends_cleanly_when_its_end_falls_between_two_clock_reads():
+    from agent_loop.server import InfrastructureError
+    slept, stopped = [], []
+    server = _escalation_server_for_deadline([], stopped, [0.0])
+    reads = iter([0.0, 4.999, 5.001] + [6.0] * 20)  # the end is 5.0: not reached yet, then passed
+    server._clock = lambda: next(reads)
+
+    def sleep(seconds):
+        assert seconds >= 0, seconds  # time.sleep raises ValueError, and the server would stay up
+        slept.append(seconds)
+    server._sleep = sleep
+    try:
+        server.ensure_up("openai:m@http://127.0.0.1:1/v1", {"start": ["x"], "ready_timeout": 5})
+    except InfrastructureError:
+        pass
+    else:
+        assert False, "no InfrastructureError"
+    assert slept == [0.0] and len(stopped) == 1 and server.proc is None, (slept, stopped, server.proc)
+
+
+def test_quick_local_requests_get_at_most_the_time_left_and_their_own_limit_past_the_deadline():
+    import httpx
+    from agent_loop import config, deadline, server as server_mod
+    seen = []
+
+    class Client:
+        def __init__(self, **kw):
+            seen.append(kw["timeout"])
+            raise httpx.ConnectError("down")
+
+    def get(url, **kw):
+        seen.append(kw["timeout"])
+        raise httpx.ConnectError("down")
+    with mock.patch.object(deadline, "_clock", lambda: 100.0), mock.patch.object(httpx, "Client", Client), \
+            mock.patch.object(server_mod.httpx, "get", get), mock.patch.dict(os.environ, {"OLLAMA_HOST": "127.0.0.1:9"}):
+        # past the deadline the server is being stopped: the check that it is silent must still work
+        for at, want in ((None, [3, 5]), (101, [1, 1]), (160, [3, 5]), (100, [3, 5]), (90, [3, 5])):
+            seen.clear()
+            with deadline.until(at):
+                assert server_mod.answers("http://127.0.0.1:1/v1") is False
+                assert config.unload_ollama_models() == []
+            assert seen == want, (at, seen)
+
+
+def test_docker_commands_around_a_test_run_cannot_wait_forever():
+    from agent_loop import deadline
+    seen = []
+
+    def fake_run(cmd, **kw):
+        seen.append((cmd[1], kw.get("timeout")))
+        if cmd[1] == "run":
+            raise subprocess.TimeoutExpired(cmd, kw["timeout"])
+        if cmd[1] == "kill":
+            raise subprocess.TimeoutExpired(cmd, kw.get("timeout") or 0)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+    ws = _SCRATCH / "docker-waits"
+    ws.mkdir(parents=True, exist_ok=True)
+    stop = checks.DOCKER_STOP_TIMEOUT
+    for at, look, run in ((None, sandbox.INSPECT_TIMEOUT, checks.CONFIG["project_test_timeout"]), (105, 5, 5)):
+        seen.clear()
+        with mock.patch.object(deadline, "_clock", lambda: 100.0), deadline.until(at), _docker_mode(), \
+                mock.patch.object(checks.time, "sleep", lambda s: None), mock.patch.object(sandbox.subprocess, "run", fake_run):
+            # the kill hangs too: the result is still the test run's own
+            assert sandbox.run_project_tests(ws, "pytest", []) == (False, f"timeout after {run:g}s"), at
+            assert seen == [("image", look), ("run", run), ("kill", stop), ("rm", stop)], (at, seen)
+            seen.clear()
+            limit = checks.TEST_TIMEOUT if at is None else 5
+            assert checks.run_tests("x = 1", ["assert x"]) == (False, f"timeout after {limit:g}s"), at
+            assert seen == [("run", limit), ("kill", stop), ("rm", stop)], (at, seen)
+
+
+def test_a_container_that_cannot_be_killed_yet_is_removed_after_a_moment():
+    for name, kill_code, want in (("running", 0, ["kill"]), ("still being created", 1, ["kill", "sleep", "rm"])):
+        calls = []
+
+        def fake_run(cmd, **kw):
+            calls.append(cmd[1])
+            assert cmd[-1] == "box" and (cmd[1] != "rm" or "-f" in cmd), cmd
+            return SimpleNamespace(returncode=kill_code, stdout="", stderr="")
+        with mock.patch.object(checks.subprocess, "run", fake_run), \
+                mock.patch.object(checks.time, "sleep", lambda s: calls.append("sleep")):
+            checks.stop_container("box")
+        assert calls == want, (name, calls)
+
+
