@@ -71,7 +71,8 @@ says so on stderr if something still listens there after that, or, on Windows, i
 cannot be used: a running launcher is still stopped with its tree, but what an exited launcher left behind is not);
 the next escalation starts it again. It stops only a server the loop started; a server you started yourself is never
 stopped. If the command cannot run, exits with an error before the server answers, or the timeout passes, the run ends
-with an `InfrastructureError` (an eval attempt is counted as an error, not a failed attempt). A launcher that exits
+with an `InfrastructureError` (an eval attempt is counted as an error, not a failed attempt, unless the
+attempt's time limit cut the wait: then it is a `timeout`). A launcher that exits
 with code 0 is not an error, since it may have left the server running; the loop still stops what the launcher left
 behind, also when it exits with an error and before it starts the launcher again, and it waits until nothing listens
 at the old server's address before it does. On Windows, the launcher starts suspended, is put in a job object and only
@@ -406,6 +407,23 @@ harness checks first).
   about runs made on other days or machines.
 - `--only a,b` picks tasks, `--attempts N` repeats each, `--budget TOKENS` stops an attempt at the
   first node boundary after its total passes that number.
+- **Time limits.** `--attempt-limit SECONDS` (default 300) cuts an attempt at that time and records
+  it as a failed attempt with result `timeout` (the `tmo` column of the table; not counted as an
+  error). `--run-limit HOURS` (default 8) ends the eval: no attempt starts after it, the attempt
+  running then is cut at it, and the report says why it stopped under `stopped`. `0` turns either
+  limit off, and the report records both. The cut lands where the attempt waits: each socket read,
+  write and connect of a model request or of the arXiv fetch, the retry wait after a model error, a
+  sandbox test run, an image build or the escalation server's start; otherwise the run stops at its
+  next step. Some things come on top of the limit: stopping the escalation server, when the attempt
+  started it, and waiting until nothing listens at its address (the bounds are under "Starting the
+  server on demand"), stopping a cut test container (about a minute at most), the `ollama_gpu_only`
+  check after a call (5 s for each wait), the Ollama unload before an `openai:` escalation server is
+  used (each of its requests can take up to 5 s, also past the limit), each check of whether the
+  escalation server answers (up to 3 s), a check that nothing else listens at its address before it is
+  started (up to 1 s), a pause of up to 1 s between the `openai` client's own
+  retries, and the name lookup of the arXiv host, which the operating system bounds.
+  An attempt counts as escalated once its escalation call has started, even if that call then fails
+  or is cut, so older reports can show fewer escalations for attempts that ended in an error.
 - **Experiments are small patches.** `AGENT_LOOP_CONFIG` names a YAML file layered over
   `config.yaml` (models and `model_options` merge key by key), so it holds only the difference.
   `experiments/` has `control` (the current `config.yaml`), `think-default` (the escalation
@@ -557,8 +575,8 @@ Model-written code is the threat. These layers apply on every run:
    read-only to the worker.
 6. **Plain names.** Thread ids (`--thread`, `--continue`) become folders and mount
    paths, so they allow only letters, digits, `.`, `_` and `-`.
-7. **Bounded.** A rejection cap, one escalation per cap, test timeouts, and
-   `--budget` tokens per eval attempt.
+7. **Bounded.** A rejection cap, one escalation per cap, test timeouts, `--budget` tokens per eval
+   attempt, and a time limit per eval attempt and per eval run.
 8. **Project code cannot replace pytest.** The test image pins pytest, puts the project on
    `sys.path` after the standard library (`work.pth`), occupies the `sitecustomize` name, and
    runs `python -I -m pytest`, so a worker-written `pytest.py` or `sitecustomize.py` cannot load

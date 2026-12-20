@@ -4091,6 +4091,18 @@ def test_paired_says_what_it_left_out_and_when_it_cannot_compare():
     assert "Paired change: not computed" in evals.compare(a, other), "compare still prints its table"
 
 
+def test_paired_says_when_the_run_limit_cut_the_last_attempt():
+    a = _fixed_report("paired-a")
+    cut = _fixed_report("paired-a")
+    cut["finished"] = True
+    cut["stopped"] = "run limit of 900 s reached; it cut the last attempt"
+    notes = paired.format_paired(a, cut)
+    assert "Note: report B was cut by the run limit (its last attempt was cut)." in notes, notes
+    assert "not finished" not in notes, notes
+    older = {k: v for k, v in cut.items() if k != "stopped"}  # an old report has no such key: no claim either way
+    assert "run limit" not in paired.format_paired(a, older)
+
+
 def test_paired_interval_known_cases():
     assert paired.interval([0] * 8) == (0.0, 0.0, 0.0)
     assert paired.interval([1] * 10) == (1.0, 1.0, 1.0)
@@ -4205,6 +4217,280 @@ def test_run_eval_budget_stops_an_attempt_and_errors_do_not_stop_the_eval():
     assert str(pathlib.Path.home()) not in first["error"] and "~" in first["error"], first["error"]
     assert second["passed"], second                    # the next attempt still ran
     assert evals.summarize(report["results"])[-1]["errors"] == 1
+
+
+def test_run_attempt_counts_any_error_past_its_deadline_as_a_timeout():
+    import pathlib, tempfile
+
+    from agent_loop import deadline
+
+    cases = (("an error after the deadline", 100, RuntimeError("docker went away"), "timeout"),
+             ("an error before the deadline", 10, RuntimeError("docker went away"), "error"),
+             ("a wait cut a moment before the deadline", 10, deadline.AttemptTimeout("cut"), "timeout"))
+    for name, step, raised, want in cases:
+        now = [0.0]
+        spec = SimpleNamespace(task="x", tests=[], kind="code", query=None, max_papers=None,
+                               project=None, test_command=None, requirements=[], protected=[])
+        out_dir = pathlib.Path(tempfile.mkdtemp(dir=_SCRATCH))
+
+        def fake_run(*args, **kwargs):
+            now[0] += step
+            raise raised
+
+        with mock.patch.object(deadline, "_clock", lambda: now[0]), \
+                mock.patch.object(evals, "run", fake_run):
+            r = evals.run_attempt("t", spec, 1, "stamp", out_dir, None, deadline_at=50)
+
+        assert r["result"] == want, name
+        assert r["passed"] is False, name
+        if want == "timeout":
+            assert "error" not in r, name
+        else:
+            assert "RuntimeError" in r["error"], name
+
+
+def test_run_eval_counts_an_attempt_past_its_limit_as_a_timeout():
+    import pathlib, tempfile
+    from agent_loop import deadline
+
+    now = [0.0]
+
+    class SlowWorker:
+        def __init__(self, step, fails):
+            self.step = step
+            self.fails = fails
+
+        def invoke(self, msg):
+            now[0] += self.step
+            if self.fails:
+                raise RuntimeError("model fell over")
+            return SimpleNamespace(content=GOOD, usage_metadata={
+                "input_tokens": 1, "output_tokens": 1, "total_tokens": 2})
+
+    cases = [
+        ("inside the limit", 10, False, 300, "approved", True),
+        ("past the limit", 400, False, 300, "timeout", False),
+        ("no limit", 400, False, None, "approved", True),
+        ("an error past the limit", 400, True, 300, "timeout", False),
+        ("an error inside the limit", 10, True, 300, "error", False),
+    ]
+    tmp = pathlib.Path(tempfile.mkdtemp(dir=_SCRATCH))
+    files = _eval_tasks(tmp)[1:]                       # good.yaml only
+    for index, (name, step, fails, attempt_limit, want_result, want_passed) in enumerate(cases):
+        install()
+        agent_nodes.MODELS["worker"] = SlowWorker(step, fails)
+        with mock.patch.object(deadline, "_clock", lambda: now[0]):
+            report, _ = evals.run_eval(files, 1, name, out_root=tmp / "out" / str(index),
+                                       attempt_limit=attempt_limit, run_limit=None,
+                                       progress=lambda *_: None)
+        r = report["results"][0]
+        summary = evals.summarize(report["results"])[-1]
+        if want_passed:
+            assert r["passed"] is True, (name, r)
+            assert r["result"] not in ("timeout", "error"), (name, r)
+        else:
+            assert r["result"] == want_result, (name, r)
+            assert r["passed"] is False, (name, r)
+        if want_result == "timeout":
+            assert "error" not in r, (name, r)
+            assert summary["timeouts"] == 1, (name, summary)
+            assert summary["errors"] == 0, (name, summary)
+            assert fails or r["tokens"]["worker"] == 2, (name, r)  # what the cut attempt used still counts
+        if want_result == "error":
+            assert summary["errors"] == 1, (name, summary)
+            assert summary["timeouts"] == 0, (name, summary)
+
+
+def test_run_eval_stops_at_the_run_limit_and_records_why():
+    import json, pathlib, tempfile
+    from agent_loop import deadline
+
+    now = [0.0]
+
+    class SlowWorker:
+        def invoke(self, msg):
+            now[0] += 250
+            return SimpleNamespace(content=GOOD, usage_metadata={
+                "input_tokens": 1, "output_tokens": 1, "total_tokens": 2})
+
+    tmp = pathlib.Path(tempfile.mkdtemp(dir=_SCRATCH))
+    files = _eval_tasks(tmp)[1:]                       # good.yaml only
+    for index, (case, attempt_limit) in enumerate(
+            [("an attempt limit too", 300), ("no attempt limit", None)]):
+        now[0] = 0.0
+        install()
+        agent_nodes.MODELS["worker"] = SlowWorker()
+        messages = []
+        with mock.patch.object(deadline, "_clock", lambda: now[0]):
+            report, path = evals.run_eval(files, 4, "runlimit",
+                                          out_root=tmp / "out" / str(index),
+                                          attempt_limit=attempt_limit, run_limit=600,
+                                          progress=messages.append)
+
+        results = report["results"]
+        assert len(results) == 3, (case, results)
+        for r in results[:2]:
+            assert r["passed"] is True, (case, r)
+            assert r["result"] not in ("timeout", "error"), (case, r)
+        assert results[2]["result"] == "timeout", (case, results)
+        assert results[2]["passed"] is False, (case, results)
+        assert report["finished"] is False, (case, report)
+        assert "run limit" in report["stopped"], (case, report)
+        assert report["attempt_limit"] == attempt_limit, (case, report)
+        assert report["run_limit"] == 600, (case, report)
+        assert messages and messages[-1].startswith("stopped: "), (case, messages)
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        assert saved["results"] == report["results"], (case, saved)
+        assert saved["stopped"] == report["stopped"], (case, saved)
+
+
+def test_run_eval_starts_no_attempt_at_the_very_second_the_run_limit_is_reached():
+    import pathlib, tempfile
+    from agent_loop import deadline
+
+    now = [0.0]
+
+    class SlowWorker:
+        def invoke(self, msg):
+            now[0] += 250
+            return SimpleNamespace(content=GOOD, usage_metadata={
+                "input_tokens": 1, "output_tokens": 1, "total_tokens": 2})
+
+    tmp = pathlib.Path(tempfile.mkdtemp(dir=_SCRATCH))
+    install()
+    agent_nodes.MODELS["worker"] = SlowWorker()
+    with mock.patch.object(deadline, "_clock", lambda: now[0]):
+        report, _ = evals.run_eval(_eval_tasks(tmp)[1:], 4, "runlimit", out_root=tmp / "out",
+                                   attempt_limit=None, run_limit=500, progress=lambda *_: None)
+    assert [r["result"] == "timeout" for r in report["results"]] == [False, True], report["results"]
+    assert "2 of 4 attempts ran" in report["stopped"], report
+
+
+def test_run_eval_starts_no_attempt_after_one_the_run_limit_cut_a_moment_early():
+    """A socket can time out a moment before the clock reaches the deadline: the run is over then too."""
+    import pathlib, tempfile
+    from agent_loop import deadline
+    tmp = pathlib.Path(tempfile.mkdtemp(dir=_SCRATCH))
+    files = _eval_tasks(tmp)[1:]
+    for index, (name, attempt_limit, ran, want) in enumerate((("the run limit cut it", 900, 1, "1 of 3 attempts ran"),
+                                                              ("the attempt limit cut it", 300, 3, None))):
+        now, ends = [0.0], []
+
+        def cut(task, spec, attempt, stamp, out_dir, budget, deadline_at=None):
+            ends.append(deadline_at)
+            now[0] = deadline_at - 0.01
+            return {"task": task, "attempt": attempt, "passed": False, "result": "timeout", "laps": 1, "escalated": False,
+                    "tokens": {}, "total_tokens": 0, "seconds": 1.0}
+        with mock.patch.object(deadline, "_clock", lambda: now[0]), mock.patch.object(evals, "run_attempt", cut):
+            report, _ = evals.run_eval(files, 3, "early", out_root=tmp / str(index), progress=lambda *_: None,
+                                       attempt_limit=attempt_limit, run_limit=600 if want else 5000)
+        assert len(ends) == len(report["results"]) == ran, (name, ends)
+        assert report["finished"] is (want is None) and (want or "") in report.get("stopped", ""), (name, report)
+
+
+def test_run_eval_starts_no_attempt_when_one_ends_cleanly_exactly_at_the_run_limit():
+    """An attempt can end cleanly exactly at the run limit: the clock landing on run_end must stop the
+    run there (`started >= run_end`, not `>`) and no further attempt may start, even though the last
+    attempt was not cut by the limit (`cut_by_run` stays False)."""
+    import pathlib, tempfile
+    from agent_loop import deadline
+
+    now = [0.0]
+    starts = []
+
+    def clean(task, spec, attempt, stamp, out_dir, budget, deadline_at=None):
+        starts.append(attempt)
+        now[0] = deadline_at          # the attempt ends exactly on the limit, without a timeout
+        return {"task": task, "attempt": attempt, "passed": False, "result": "fail", "laps": 1,
+                "escalated": False, "tokens": {}, "total_tokens": 0, "seconds": 1.0}
+
+    tmp = pathlib.Path(tempfile.mkdtemp(dir=_SCRATCH))
+    files = _eval_tasks(tmp)[1:]                       # good.yaml only
+    with mock.patch.object(deadline, "_clock", lambda: now[0]), \
+            mock.patch.object(evals, "run_attempt", clean):
+        report, _ = evals.run_eval(files, 2, "clean-limit", out_root=tmp / "out",
+                                   attempt_limit=None, run_limit=600, progress=lambda *_: None)
+
+    assert starts == [1], starts                        # a second attempt never starts
+    assert len(report["results"]) == 1, report["results"]
+    failed = sum(1 for r in report["results"] if not r["passed"])
+    assert failed == 1, report["results"]               # the failed count does not go up
+    assert report["finished"] is False, report
+    assert "1 of 2 attempts ran" in report["stopped"], report
+
+
+def test_run_eval_with_no_limits_runs_every_attempt_even_after_a_timeout_result():
+    """With no attempt or run limit, a "timeout" result never stops the run: every attempt runs."""
+    import pathlib, tempfile
+    from agent_loop import deadline
+
+    now = [0.0]
+    attempts = []
+    stamps = []
+
+    def slow(task, spec, attempt, stamp, out_dir, budget, deadline_at=None):
+        attempts.append(attempt)
+        stamps.append(deadline_at)
+        return {"task": task, "attempt": attempt, "passed": False, "result": "timeout", "laps": 1,
+                "escalated": False, "tokens": {}, "total_tokens": 0, "seconds": 1.0}
+
+    tmp = pathlib.Path(tempfile.mkdtemp(dir=_SCRATCH))
+    files = _eval_tasks(tmp)[1:]                       # good.yaml only
+    with mock.patch.object(deadline, "_clock", lambda: now[0]), \
+            mock.patch.object(evals, "run_attempt", slow):
+        report, _ = evals.run_eval(files, 3, "no-limits", out_root=tmp / "out",
+                                   attempt_limit=None, run_limit=None, progress=lambda *_: None)
+
+    assert attempts == [1, 2, 3], attempts              # every attempt runs despite the timeouts
+    assert all(s is None for s in stamps), stamps       # no deadline is handed to the attempt
+    assert len(report["results"]) == 3, report["results"]
+    assert report["finished"] is True, report
+    assert "stopped" not in report, report
+
+
+def test_eval_command_line_limits_reach_run_eval():
+    import contextlib, io, sys
+
+    class _Out(io.StringIO):
+        def reconfigure(self, **kw):
+            pass
+
+    cases = [
+        ("defaults", [], (300.0, 28800.0)),
+        ("both off", ["--attempt-limit", "0", "--run-limit", "0"], (None, None)),
+        ("set", ["--attempt-limit", "120", "--run-limit", "1.5"], (120.0, 5400.0)),
+        ("negative attempt limit", ["--attempt-limit", "-1"], "refused"),
+        ("negative run limit", ["--run-limit", "-2"], "refused"),
+        ("nan attempt limit", ["--attempt-limit", "nan"], "refused"),
+        ("infinite run limit", ["--run-limit", "inf"], "refused"),
+        ("run limit infinite in seconds", ["--run-limit", "1e308"], "refused"),
+    ]
+    for name, argv, want in cases:
+        recorded = {}
+
+        def fake_run_eval(*args, **kwargs):
+            recorded.update(kwargs)
+            return {"results": []}, evals.runs.RUNS_DIR / "evals" / "x.json"
+
+        with mock.patch.object(sys, "argv", ["evals", *argv]), \
+                mock.patch.object(evals, "preflight", lambda *a, **kw: None), \
+                mock.patch.object(evals, "run_eval", fake_run_eval):
+            if want == "refused":
+                try:
+                    with contextlib.redirect_stdout(_Out()), \
+                            contextlib.redirect_stderr(io.StringIO()):
+                        evals.main()
+                except SystemExit as exc:
+                    assert exc.code == 2, (name, exc.code)
+                    assert not recorded, (name, recorded)
+                else:
+                    assert False, (name, "not refused")
+            else:
+                with contextlib.redirect_stdout(_Out()), \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    evals.main()
+                assert recorded["attempt_limit"] == want[0], (name, recorded)
+                assert recorded["run_limit"] == want[1], (name, recorded)
 
 
 class FailsOn(PromptLLM):
@@ -7782,3 +8068,72 @@ def test_a_container_that_cannot_be_killed_yet_is_removed_after_a_moment():
         assert calls == want, (name, calls)
 
 
+def test_the_report_says_so_when_the_run_limit_cuts_the_last_attempt():
+    import json, pathlib, tempfile
+    from agent_loop import deadline
+    now = [0.0]
+
+    class SlowWorker:
+        def invoke(self, msg):
+            now[0] += 250
+            return SimpleNamespace(content=GOOD, usage_metadata={
+                "input_tokens": 1, "output_tokens": 1, "total_tokens": 2})
+
+    tmp = pathlib.Path(tempfile.mkdtemp(dir=_SCRATCH))
+    rows = (("the run limit cuts the last attempt", 300, 450, True), ("nothing is cut", 300, 900, False),
+            ("the attempt limit cuts it", 200, 900, False))
+    for index, (name, attempt_limit, run_limit, want) in enumerate(rows):
+        now[0] = 0.0
+        install()
+        agent_nodes.MODELS["worker"] = SlowWorker()
+        messages = []
+        with mock.patch.object(deadline, "_clock", lambda: now[0]):
+            report, path = evals.run_eval(_eval_tasks(tmp)[1:], 2, "last", out_root=tmp / str(index), progress=messages.append,
+                                          attempt_limit=attempt_limit, run_limit=run_limit)
+        assert len(report["results"]) == 2 and report["finished"] is True, (name, report)  # every attempt ran
+        assert ("stopped" in report) is want, (name, report)
+        assert json.loads(path.read_text(encoding="utf-8")).get("stopped") == report.get("stopped"), name
+        if want:
+            assert "run limit" in report["stopped"] and "last attempt" in report["stopped"], report["stopped"]
+            assert messages[-1].startswith("stopped: "), messages
+
+
+def test_an_attempt_cut_or_broken_in_its_escalation_call_still_counts_as_escalated():
+    import pathlib, tempfile
+    from agent_loop import deadline, trace
+    spec = SimpleNamespace(task="x", tests=[], kind="code", query=None, max_papers=None,
+                           project=None, test_command=None, requirements=[], protected=[])
+    for step, want in ((100, "timeout"), (10, "error")):
+        now = [0.0]
+
+        class Dies:
+            def invoke(self, prompt):
+                now[0] += step
+                raise RuntimeError("gone")
+
+        def fake_run(*args, **kwargs):
+            fine = SimpleNamespace(content="x", usage_metadata={"input_tokens": 1, "output_tokens": 1, "total_tokens": 2})
+            trace.llm_call("worker", SimpleNamespace(invoke=lambda prompt: fine), "p")
+            trace.llm_call("escalation", Dies(), "p")
+        with mock.patch.object(deadline, "_clock", lambda: now[0]), mock.patch.object(evals, "run", fake_run):
+            r = evals.run_attempt("t", spec, 1, "stamp", pathlib.Path(tempfile.mkdtemp(dir=_SCRATCH)), None, deadline_at=50)
+        assert (r["result"], r["escalated"], r["laps"], r["total_tokens"]) == (want, True, 2, 2), r
+
+
+if __name__ == "__main__":
+    tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
+    passed = 0
+    skipped = 0
+    for fn in tests:
+        try:
+            fn()
+        except unittest.SkipTest as exc:
+            print(f"{fn.__name__}: skipped ({exc})")
+            skipped += 1
+            continue
+        print(f"{fn.__name__}: ok")
+        passed += 1
+    summary = f"{passed} offline checks passed"
+    if skipped:
+        summary += f", {skipped} skipped"
+    print(summary)
