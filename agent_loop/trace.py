@@ -9,6 +9,7 @@ import threading
 import time
 from pathlib import Path
 
+from . import deadline
 from .config import CONFIG, OffGpuError, ollama_models_off_gpu
 from .state import merge_usage, usage
 from .workspace import SECRET_CONTENT
@@ -81,12 +82,22 @@ def llm_call(role: str, model, prompt: str, model_of: str | None = None):
             resp = model.invoke(prompt)
             break
         except Exception as exc:
-            if attempt == 1 and _transient(exc):
-                emit("llm_retry", role=role, wait=RETRY_WAIT, error=clean(f"{type(exc).__name__}: {exc}", 400))
-                time.sleep(RETRY_WAIT)
-                continue
+            # past the attempt's deadline, no retry, whatever the error
+            if attempt == 1 and _transient(exc) and not deadline.expired():
+                left = deadline.remaining()  # not `cap`: raising here would skip the record of this call below
+                wait = RETRY_WAIT if left is None else max(0.0, min(RETRY_WAIT, left))
+                emit("llm_retry", role=role, wait=wait, error=clean(f"{type(exc).__name__}: {exc}", 400))
+                time.sleep(wait)
+                if not deadline.expired():
+                    continue
             emit("llm_error", role=role, seconds=round(time.monotonic() - started, 2),
                  error=clean(f"{type(exc).__name__}: {exc}", 400))
+            # a failed escalation call still ran: the attempt's result counts it as escalated
+            # (other failed calls add no tokens or laps: the tests count only calls that returned)
+            if role == "escalation":
+                _spent.update(merge_usage(_spent, {"escalate": {"calls": 1}}))
+            if deadline.expired() and not isinstance(exc, deadline.AttemptTimeout):
+                raise deadline.AttemptTimeout("the attempt ran past its deadline during a model call") from exc
             raise
     spec = CONFIG["models"].get(model_of or role, "")
     if CONFIG.get("ollama_gpu_only") and spec.startswith("ollama:"):

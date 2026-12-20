@@ -12,13 +12,14 @@ import tempfile
 import uuid
 from pathlib import Path
 
-from . import checks
+from . import checks, deadline
 from .config import CONFIG
 from .workspace import WorkspaceError, make_readable
 
 DOCKERFILE = Path(__file__).resolve().parent.parent / "sandbox" / "Dockerfile"
 VERIFIER = Path(__file__).resolve().parent.parent / "sandbox" / "verify_pytest.py"  # the image's last build step
 SCRATCH = Path(__file__).resolve().parent.parent / ".scratch"  # build contexts go here, never the system temp
+INSPECT_TIMEOUT = 60
 BUILD_TIMEOUT = 600
 UNSAFE_MOUNT_CHARS = (",", '"', "'", chr(10), chr(13))
 OUTPUT_TAIL = 3000
@@ -73,7 +74,8 @@ def ensure_image(requirements: list[str]) -> str:
     requirements = validate_requirements(requirements)
     tag = image_tag(requirements)
     try:
-        if subprocess.run(["docker", "image", "inspect", tag], capture_output=True).returncode == 0:
+        if subprocess.run(["docker", "image", "inspect", tag], capture_output=True,
+                          timeout=deadline.cap(INSPECT_TIMEOUT)).returncode == 0:
             return tag
         SCRATCH.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=SCRATCH) as ctx:
@@ -83,7 +85,7 @@ def ensure_image(requirements: list[str]) -> str:
             print(f"building sandbox image {tag} (requirements: {requirements or 'none'}) ...")
             build = subprocess.run(
                 ["docker", "build", "--build-arg", f"BASE={CONFIG['sandbox_image']}", "-t", tag, ctx],
-                capture_output=True, encoding="utf-8", errors="replace", timeout=BUILD_TIMEOUT)
+                capture_output=True, encoding="utf-8", errors="replace", timeout=deadline.cap(BUILD_TIMEOUT))
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise SandboxError(f"could not build the sandbox image: {exc} "
                            "(install Docker and start it)") from exc
@@ -123,10 +125,10 @@ def project_docker_cmd(name: str, workspace: Path, image: str, command: str) -> 
 
 
 def run_project_tests(workspace: Path, command: str, requirements: list[str]) -> tuple[bool, str]:
-    """Run the project's tests in the sandbox; never raises."""
+    """Run the project's tests in the sandbox. Failures come back as (False, text); the only exception is
+    deadline.AttemptTimeout when the attempt's deadline has passed before the test run starts."""
     if checks.SANDBOX != "docker":
         return False, "project tasks need `sandbox: docker` in config.yaml (no local mode for real projects)"
-    timeout = CONFIG["project_test_timeout"]
     safe, why = checks.verify_sandbox()  # same lockdown flags; refuse to run anything if it is not real
     if not safe:
         return False, why
@@ -139,12 +141,13 @@ def run_project_tests(workspace: Path, command: str, requirements: list[str]) ->
     try:
         image = ensure_image(requirements)
         name = f"agent-loop-{uuid.uuid4().hex[:12]}"
+        timeout = deadline.cap(CONFIG["project_test_timeout"])  # after the self-check and the build, which take time
         try:
             proc = subprocess.run(project_docker_cmd(name, workspace, image, command),
                                   capture_output=True, encoding="utf-8", errors="replace", timeout=timeout, check=False)
         except subprocess.TimeoutExpired:
-            subprocess.run(["docker", "kill", name], capture_output=True, check=False)
-            return False, f"timeout after {timeout}s"
+            checks.stop_container(name)
+            return False, f"timeout after {timeout:g}s"
     except (SandboxError, ValueError) as exc:
         return False, str(exc)
     except OSError as exc:

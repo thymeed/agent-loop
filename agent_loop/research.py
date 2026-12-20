@@ -3,6 +3,8 @@ import xml.etree.ElementTree as ET
 
 import httpx
 
+from . import deadline
+
 ARXIV_API = "https://export.arxiv.org/api/query"
 _NS = {"a": "http://www.w3.org/2005/Atom"}
 FETCH_TIMEOUT = 20
@@ -53,11 +55,22 @@ def parse_feed(xml_text: str) -> list[dict]:
     return papers
 
 
+def _client() -> httpx.Client:
+    """The client for arXiv, the one outside request: it follows the environment's proxies, and every connection,
+    through a proxy or not, is cut at the eval attempt's deadline."""
+    client = httpx.Client(timeout=FETCH_TIMEOUT, follow_redirects=True)
+    for transport in (client._transport, *client._mounts.values()):
+        if transport is not None:  # None: NO_PROXY, the plain transport is used
+            deadline.cut_sockets(transport)
+    return client
+
+
 def fetch_papers(query: str, max_papers: int) -> list[dict]:
     """Newest arXiv papers matching `query`. Raises if the fetch fails or finds nothing."""
     params = {"search_query": query, "max_results": max_papers,
               "sortBy": "submittedDate", "sortOrder": "descending"}
-    resp = httpx.get(ARXIV_API, params=params, timeout=FETCH_TIMEOUT, follow_redirects=True)
+    with _client() as client:
+        resp = client.get(ARXIV_API, params=params)
     resp.raise_for_status()
     papers = parse_feed(resp.text)
     if not papers:

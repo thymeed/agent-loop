@@ -100,6 +100,8 @@ def format_paired(a: dict, b: dict, boot: int = BOOTSTRAP, seed: int = SEED) -> 
     for label, report in (("A", a), ("B", b)):
         if report.get("finished") is False:
             notes.append(f"report {label} is not finished (a run that stopped early)")
+        elif report.get("stopped"):
+            notes.append(f"report {label} was cut by the run limit (its last attempt was cut)")
     if matched["only_a"] or matched["only_b"]:
         notes.append(f"{matched['only_a']} attempt(s) only in A and {matched['only_b']} only in B are left out")
     head = (f"{'task':16s} {'pairs':>5s} {'A rate':>7s} {'B rate':>7s} {'change B-A':>11s} "

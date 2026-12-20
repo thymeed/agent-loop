@@ -10,6 +10,7 @@ import argparse
 import contextlib
 import io
 import json
+import math
 import os
 import sys
 import time
@@ -18,7 +19,7 @@ from pathlib import Path
 
 import httpx
 
-from . import paired, runs, server, trace, workspace
+from . import deadline, paired, runs, server, trace, workspace
 from .cli import expand_task_files, run
 from .config import CONFIG, OffGpuError
 from .tasks import load_task
@@ -34,27 +35,32 @@ def _scrub(text: str) -> str:
 
 
 def run_attempt(name: str, spec, attempt: int, stamp: str, out_dir: Path,
-                max_tokens: int | None) -> dict:
-    """One attempt at one task, non-interactive (the owner call at the cap is 'stop')."""
+                max_tokens: int | None, deadline_at: float | None = None) -> dict:
+    """One attempt at one task, non-interactive (the owner call at the cap is 'stop'). An attempt cut
+    at its deadline counts as a failed attempt with result "timeout"."""
     timings: dict[str, float] = {}
     started = time.monotonic()
     error = None
+    timed_out = False
     values: dict = {}
     spent = trace.start_count()
-    try:
-        with contextlib.redirect_stdout(io.StringIO()):
-            values = run(
-                spec.task, tests=spec.tests, kind=spec.kind, query=spec.query,
-                max_papers=spec.max_papers, project=spec.project,
-                test_command=spec.test_command, requirements=spec.requirements,
-                protected=spec.protected, resume_with="stop",
-                thread=f"{stamp}-{name}-{attempt}", runs_dir=out_dir,
-                timings=timings, max_tokens=max_tokens)
-    except OffGpuError:  # not one broken attempt: every later one would crawl on the CPU too
-        raise
-    except Exception as exc:  # one broken attempt (Ollama hiccup, Docker down) must not lose the rest
-        error = _scrub(f"{type(exc).__name__}: {exc}")[:300]
-    counts = spent if error else values.get("tokens", {})  # an errored run has no final state
+    with deadline.until(deadline_at):
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                values = run(
+                    spec.task, tests=spec.tests, kind=spec.kind, query=spec.query,
+                    max_papers=spec.max_papers, project=spec.project,
+                    test_command=spec.test_command, requirements=spec.requirements,
+                    protected=spec.protected, resume_with="stop",
+                    thread=f"{stamp}-{name}-{attempt}", runs_dir=out_dir,
+                    timings=timings, max_tokens=max_tokens)
+        except OffGpuError:  # not one broken attempt: every later one would crawl on the CPU too
+            raise
+        except Exception as exc:  # one broken attempt (Ollama hiccup, Docker down) must not lose the rest
+            timed_out = isinstance(exc, deadline.AttemptTimeout) or deadline.expired()
+            if not timed_out:
+                error = _scrub(f"{type(exc).__name__}: {exc}")[:300]
+    counts = spent if error or timed_out else values.get("tokens", {})  # an errored run has no final state
     tokens = {n: c.get("total", 0) for n, c in counts.items()}
     calls = {n: c.get("calls", 0) for n, c in counts.items()}
     passed = bool(values.get("approved") and values.get("tests_passed") and not values.get("outcome"))
@@ -62,7 +68,7 @@ def run_attempt(name: str, spec, attempt: int, stamp: str, out_dir: Path,
         "task": name,
         "attempt": attempt,
         "passed": passed,
-        "result": "error" if error else runs.result_label(values),
+        "result": "timeout" if timed_out else "error" if error else runs.result_label(values),
         "laps": calls.get("worker", 0) + calls.get("escalate", 0),
         "escalated": calls.get("escalate", 0) > 0,
         "tokens": tokens,
@@ -96,8 +102,10 @@ def save_report(report: dict, path: Path) -> None:
 
 
 def run_eval(task_files: list[str], attempts: int, label: str, *, out_root: Path = EVALS_DIR,
-             budget: int | None = None, progress=print, only: set[str] | None = None) -> tuple[dict, Path]:
-    """Run every task `attempts` times. The report is saved after each attempt."""
+             budget: int | None = None, progress=print, only: set[str] | None = None,
+             attempt_limit: float | None = 300, run_limit: float | None = 8 * 3600) -> tuple[dict, Path]:
+    """Run every task `attempts` times. The report is saved after each attempt. `attempt_limit` and
+    `run_limit` are seconds for one attempt and for the whole run (None for no limit)."""
     # The suffix keeps two evals started in the same second from sharing a thread (and its state).
     stamp = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:4]
     slug = "".join(ch if ch.isalnum() or ch in "-_" else "-" for ch in label)
@@ -110,17 +118,39 @@ def run_eval(task_files: list[str], attempts: int, label: str, *, out_root: Path
             raise SystemExit(f"no such eval task(s): {', '.join(sorted(unknown))}")
         jobs = [(n, s) for n, s in jobs if n in only]
     report = new_report(label, attempts, budget)
+    report["attempt_limit"] = attempt_limit
+    report["run_limit"] = run_limit
     total = len(jobs) * attempts
+    cut_by_run = False
+    run_end = None if run_limit is None else deadline._clock() + run_limit
     try:
-        for name, spec in jobs:
-            for attempt in range(1, attempts + 1):
-                result = run_attempt(name, spec, attempt, stamp, out_dir, budget)
-                report["results"].append(result)
-                save_report(report, report_path)
-                progress(f"[{len(report['results'])}/{total}] {name} #{attempt}: "
-                         f"{'PASS' if result['passed'] else 'FAIL'} ({result['result']}) "
-                         f"laps={result['laps']} tokens={result['total_tokens']} {result['seconds']}s")
-        report["finished"] = True
+        for name, spec, attempt in [(name, spec, attempt) for name, spec in jobs
+                                    for attempt in range(1, attempts + 1)]:
+            started = deadline._clock()
+            # `cut_by_run`: a socket can time out a moment before the clock reaches the end
+            if cut_by_run or (run_end is not None and started >= run_end):
+                report["stopped"] = (f"run limit of {run_limit:g} s reached; "
+                                     f"{len(report['results'])} of {total} attempts ran")
+                progress(f"stopped: {report['stopped']}; the report so far is saved")
+                break
+            deadlines = []
+            if attempt_limit is not None:
+                deadlines.append(started + attempt_limit)
+            if run_end is not None:
+                deadlines.append(run_end)
+            limit_end = min(deadlines) if deadlines else None
+            result = run_attempt(name, spec, attempt, stamp, out_dir, budget, deadline_at=limit_end)
+            cut_by_run = result["result"] == "timeout" and run_end is not None and limit_end == run_end
+            report["results"].append(result)
+            save_report(report, report_path)
+            progress(f"[{len(report['results'])}/{total}] {name} #{attempt}: "
+                     f"{'PASS' if result['passed'] else 'FAIL'} ({result['result']}) "
+                     f"laps={result['laps']} tokens={result['total_tokens']} {result['seconds']}s")
+        else:
+            report["finished"] = True
+            if cut_by_run:  # every attempt ran, the last one not to its own end
+                report["stopped"] = f"run limit of {run_limit:g} s reached; it cut the last attempt"
+                progress(f"stopped: {report['stopped']}")
     except KeyboardInterrupt:
         progress("interrupted: the report so far is saved")
     except OffGpuError as exc:
@@ -153,6 +183,7 @@ def summarize(results: list[dict]) -> list[dict]:
             "mean_laps_to_pass": _mean([r["laps"] for r in passes]),
             "escalated": sum(1 for r in group if r["escalated"]),
             "errors": sum(1 for r in group if r["result"] == "error"),
+            "timeouts": sum(1 for r in group if r["result"] == "timeout"),
             "mean_tokens": _mean([r["total_tokens"] for r in group]),
             "mean_seconds": _mean([r["seconds"] for r in group]),
         })
@@ -164,14 +195,16 @@ def _fmt(value, spec="{:.1f}") -> str:
 
 
 def format_table(rows: list[dict]) -> str:
-    head = f"{'task':16s} {'pass':>7s} {'rate':>6s} {'laps*':>6s} {'esc':>4s} {'err':>4s} {'tokens':>8s} {'secs':>7s}"
+    head = (f"{'task':16s} {'pass':>7s} {'rate':>6s} {'laps*':>6s} {'esc':>4s} {'err':>4s} "
+            f"{'tmo':>4s} {'tokens':>8s} {'secs':>7s}")
     lines = [head, "-" * len(head)]
     for r in rows:
         lines.append(
             f"{r['task']:16s} {str(r['passes']) + '/' + str(r['n']):>7s} {r['rate'] * 100:>5.0f}% "
             f"{_fmt(r['mean_laps_to_pass']):>6s} {r['escalated']:>4d} {r['errors']:>4d} "
-            f"{_fmt(r['mean_tokens'], '{:.0f}'):>8s} {_fmt(r['mean_seconds']):>7s}")
+            f"{r['timeouts']:>4d} {_fmt(r['mean_tokens'], '{:.0f}'):>8s} {_fmt(r['mean_seconds']):>7s}")
     lines.append("* mean worker/escalation laps among the attempts that passed")
+    lines.append("tmo: attempts cut at their time limit (counted as failed)")
     return "\n".join(lines)
 
 
@@ -259,6 +292,12 @@ def main() -> None:
     ap.add_argument("--budget", type=int, default=None, metavar="TOKENS",
                     help="stop an attempt once it has used this many tokens")
     ap.add_argument("--only", default=None, help="comma-separated task names to run")
+    ap.add_argument("--attempt-limit", type=float, default=300, metavar="SECONDS",
+                    help="cut each attempt after this many seconds and count it as failed; "
+                         "0 for no limit (default 300)")
+    ap.add_argument("--run-limit", type=float, default=8, metavar="HOURS",
+                    help="start no attempt after this many hours and cut the one running then; "
+                         "0 for no limit (default 8)")
     ap.add_argument("--compare", nargs=2, metavar=("A.json", "B.json"),
                     help="print the change from report A to report B and exit")
     args = ap.parse_args()
@@ -269,6 +308,8 @@ def main() -> None:
         return
     if args.attempts < 1:
         ap.error("--attempts must be at least 1")
+    if not all(math.isfinite(v) and v >= 0 for v in (args.attempt_limit, args.run_limit * 3600)):
+        ap.error("--attempt-limit and --run-limit must be finite numbers, 0 or more")
 
     files = expand_task_files(args.tasks or [str(Path(__file__).resolve().parent.parent / "evals")])
     preflight()
@@ -277,7 +318,8 @@ def main() -> None:
     line = config_line(CONFIG)
     if line:
         print(line)
-    report, path = run_eval(files, args.attempts, args.label, budget=args.budget, only=only)
+    report, path = run_eval(files, args.attempts, args.label, budget=args.budget, only=only,
+                            attempt_limit=args.attempt_limit or None, run_limit=args.run_limit * 3600 or None)
     print("\n" + format_table(summarize(report["results"])))
     print(f"\nreport: {path.relative_to(runs.RUNS_DIR.parent)}")
 

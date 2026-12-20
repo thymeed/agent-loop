@@ -11,7 +11,7 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import Command
 
 from .checks import IMPOSSIBLE_TESTS, TESTS
-from . import mailbox, runs, trace, workspace
+from . import deadline, mailbox, runs, trace, workspace
 from .config import CONFIG
 from .graph import compile_graph, graph
 from .tasks import Task, load_task
@@ -130,6 +130,7 @@ def run(task: str | None, *, tests: list[str] | None = None,
                         timings[node] = timings.get(node, 0.0) + (now - clock)
                     used += sum(c.get("total", 0) for c in (update or {}).get("tokens", {}).values())
             clock = now
+            deadline.check()  # past the eval attempt's deadline: stop at this step boundary
             if max_tokens is not None and used > max_tokens:
                 over_budget = True
                 break

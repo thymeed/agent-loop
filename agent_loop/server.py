@@ -13,7 +13,7 @@ from pathlib import Path
 
 import httpx
 
-from . import runs
+from . import deadline, runs
 from .config import _require_loopback
 
 READY_INTERVAL = 1.0  # seconds between two "are you ready" asks
@@ -33,7 +33,7 @@ def answers(base_url: str) -> bool:
     """True when the server lists its models (HTTP 200 on <base url>/models)."""
     try:
         # trust_env=False: the server is on this machine, no proxy from the environment may see this.
-        return httpx.get(f"{base_url}/models", timeout=3, trust_env=False).status_code == 200
+        return httpx.get(f"{base_url}/models", timeout=deadline.quick(3), trust_env=False).status_code == 200
     except httpx.HTTPError:
         return False
 
@@ -543,6 +543,7 @@ class EscalationServer:
             self._stop(old)
             self._wait_until_silent()  # a server still closing its socket would fail the relaunch
         if self.proc is None:  # never started, or it died: start it
+            deadline.check()  # nothing is launched past the attempt's deadline; the stop above can take long
             if self._port_open(base_url):
                 raise InfrastructureError(f"something is already listening at {base_url} but does not answer "
                                           f"{base_url}/models with HTTP 200; the escalation server was not started")
@@ -554,7 +555,12 @@ class EscalationServer:
             if not self._registered:  # the server is started again for each escalation; one exit hook is enough
                 self._register(self.shutdown)
                 self._registered = True
-        self._wait_ready(base_url, settings["ready_timeout"])
+        try:
+            timeout = deadline.cap(settings["ready_timeout"])
+        except deadline.AttemptTimeout:
+            self.shutdown()  # the deadline passed during the launch: stop the server this object started
+            raise
+        self._wait_ready(base_url, timeout)
 
     def _wait_ready(self, base_url: str, timeout: float) -> None:
         deadline = self._clock() + timeout
@@ -571,7 +577,7 @@ class EscalationServer:
                 self.shutdown()
                 raise InfrastructureError(f"the escalation server did not answer within {timeout:g} s "
                                           f"(output: {self._log_path})")
-            self._sleep(READY_INTERVAL)
+            self._sleep(max(0.0, min(READY_INTERVAL, deadline - self._clock())))
 
     def shutdown(self) -> None:
         """Stop the server this object started; does nothing for one it did not start."""
