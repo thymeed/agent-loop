@@ -100,13 +100,19 @@ def llm_call(role: str, model, prompt: str, model_of: str | None = None):
                 raise deadline.AttemptTimeout("the attempt ran past its deadline during a model call") from exc
             raise
     spec = CONFIG["models"].get(model_of or role, "")
-    if CONFIG.get("ollama_gpu_only") and spec.startswith("ollama:"):
+    if CONFIG.get("ollama_gpu_only") and spec.startswith("ollama:") and not deadline.expired():
         try:
             off = ollama_models_off_gpu(spec.partition(":")[2])  # right after the call, while that model is loaded
             if off:
                 raise OffGpuError(f"Ollama ran {', '.join(off)} partly on the CPU; ollama_gpu_only stops the run")
         except OffGpuError as exc:
             emit("llm_error", role=role, seconds=round(time.monotonic() - started, 2), error=clean(str(exc), 400))
+            raise
+        except deadline.AttemptTimeout as exc:
+            # the check was cut by the deadline, but the call had already returned: its tokens are kept
+            emit("llm_error", role=role, seconds=round(time.monotonic() - started, 2), error=clean(str(exc), 400))
+            name = "escalate" if role == "escalation" else role  # the name the node reports its tokens under
+            _spent.update(merge_usage(_spent, {name: usage(resp)}))
             raise
     name = "escalate" if role == "escalation" else role  # the name the node reports its tokens under
     _spent.update(merge_usage(_spent, {name: usage(resp)}))

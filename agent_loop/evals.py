@@ -44,6 +44,7 @@ def run_attempt(name: str, spec, attempt: int, stamp: str, out_dir: Path,
     timed_out = False
     values: dict = {}
     spent = trace.start_count()
+    server.SERVER.start_seconds = None
     with deadline.until(deadline_at):
         try:
             with contextlib.redirect_stdout(io.StringIO()):
@@ -75,6 +76,7 @@ def run_attempt(name: str, spec, attempt: int, stamp: str, out_dir: Path,
         "total_tokens": sum(tokens.values()),
         "seconds": round(time.monotonic() - started, 1),
         "node_seconds": {n: round(s, 1) for n, s in timings.items()},
+        **({"server_start_seconds": server.SERVER.start_seconds} if server.SERVER.start_seconds is not None else {}),
         **({"error": error} if error else {}),
     }
 
@@ -283,6 +285,17 @@ def config_line(cfg: dict) -> str:
     return f"options: {cfg['model_options']}   patch: {cfg['override']}{variants}"
 
 
+def ready_timeout_warning(escalation_server: dict | None, attempt_limit: float | None) -> str:
+    """A warning when the escalation server's ready_timeout is at least half the attempt limit; "" otherwise."""
+    if not escalation_server or attempt_limit is None:
+        return ""
+    t = escalation_server["ready_timeout"]
+    if t >= attempt_limit / 2:
+        return (f"warning: escalation_server.ready_timeout ({t:g} s) is at least half of "
+                f"--attempt-limit ({attempt_limit:g} s): a slow server start can use up most of an attempt")
+    return ""
+
+
 def main() -> None:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
@@ -318,6 +331,9 @@ def main() -> None:
     line = config_line(CONFIG)
     if line:
         print(line)
+    warning = ready_timeout_warning(CONFIG["escalation_server"], args.attempt_limit or None)
+    if warning:
+        print(warning)
     report, path = run_eval(files, args.attempts, args.label, budget=args.budget, only=only,
                             attempt_limit=args.attempt_limit or None, run_limit=args.run_limit * 3600 or None)
     print("\n" + format_table(summarize(report["results"])))

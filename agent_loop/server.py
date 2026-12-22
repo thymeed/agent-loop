@@ -166,9 +166,25 @@ def launch(argv: list[str], log_path: Path, *, jobs=_JOBS):
 _SIGKILL = getattr(signal, "SIGKILL", 9)  # Windows has no SIGKILL; only the POSIX branch sends it
 
 
-EXIT_WAIT = 30.0  # seconds to wait for the whole tree to exit, so its GPU memory is free again
+EXIT_WAIT = 10.0  # seconds to wait for the whole tree to exit, so its GPU memory is free again
+PS_TIMEOUT = 10.0  # the longest one `ps` call may take
+STOP_BUDGET = 20.0  # the longest the whole of stop_tree may take, `ps` calls included
+# What stopping a server this object started can cost at worst: the stop budget, the exit wait, the
+# last port check of that wait (1 s; it may start right at the wait's end) and a second to spare. Kept
+# back from the attempt's deadline from the launch until the stop is done, so the work in between is
+# cut early and the stop still fits inside the attempt.
+SERVER_STOP_RESERVE = STOP_BUDGET + EXIT_WAIT + 2
+_ps_until = None  # when the stop budget ends (on _ps_clock), or None when no stop is running
+_ps_clock = time.monotonic  # the clock _ps_until is read on: stop_tree's own clock while a stop runs
 _ALREADY_REAPED = ("the escalation server's launcher was already reaped; its process group gets no further signal, "
                    "since the group ID may belong to someone else now")
+
+
+def _ps_timeout() -> float:
+    """How long the next `ps` call may take: PS_TIMEOUT, cut to the remaining stop budget."""
+    if _ps_until is None:
+        return PS_TIMEOUT
+    return min(PS_TIMEOUT, _ps_until - _ps_clock())
 
 
 def _posix_group_table() -> dict[int, tuple[int, bool]] | None:
@@ -184,8 +200,11 @@ def _posix_group_table() -> dict[int, tuple[int, bool]] | None:
                     except (OSError, IndexError, ValueError):  # exited while we looked
                         continue
         else:
+            timeout = _ps_timeout()
+            if timeout <= 0:
+                return None
             out = subprocess.run(["ps", "-A", "-o", "pid=,pgid=,stat="], capture_output=True, text=True,
-                                 errors="replace", timeout=30)
+                                 errors="replace", timeout=timeout)
             if out.returncode != 0:
                 return None
             for line in out.stdout.splitlines():
@@ -260,8 +279,11 @@ def _posix_descendants(pid: int) -> dict[int, str | None] | None:
                     except (OSError, IndexError, ValueError):  # exited while we looked
                         continue
         else:
+            timeout = _ps_timeout()
+            if timeout <= 0:
+                return None
             out = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,lstart="], capture_output=True, text=True,
-                                 errors="replace", timeout=30)
+                                 errors="replace", timeout=timeout)
             if out.returncode != 0:
                 return None
             for line in out.stdout.splitlines():
@@ -284,8 +306,11 @@ def _posix_start_time(pid: int) -> str | None:
     try:
         if Path("/proc/self/stat").exists():  # field 22; the split is after the command name, field 2
             return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[19]
+        timeout = _ps_timeout()
+        if timeout <= 0:
+            return None
         out = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True,
-                             errors="replace", timeout=30)
+                             errors="replace", timeout=timeout)
     except (OSError, IndexError, subprocess.TimeoutExpired):
         return None
     return (out.stdout.strip() or None) if out.returncode == 0 else None
@@ -314,7 +339,7 @@ def _port_open(base_url: str) -> bool:
     from urllib.parse import urlsplit
     try:
         parts = urlsplit(base_url)
-        with socket.create_connection((parts.hostname, parts.port or (443 if parts.scheme == "https" else 80)), timeout=1):
+        with socket.create_connection((parts.hostname, parts.port or (443 if parts.scheme == "https" else 80)), timeout=deadline.quick(1)):
             return True
     except (OSError, ValueError):
         return False
@@ -327,7 +352,7 @@ def _warn(message: str) -> None:
         pass
 
 
-def _stop_job(proc, exited: bool, jobs, sleep, clock, warn) -> None:
+def _stop_job(proc, exited: bool, jobs, sleep, clock, warn, stop_end) -> None:
     """The Windows side of `stop_tree`."""
     if getattr(proc, "job_closed", False):  # stopped before
         return
@@ -340,13 +365,15 @@ def _stop_job(proc, exited: bool, jobs, sleep, clock, warn) -> None:
         else:
             warn("could not stop the escalation server's job object; stopping the launcher's tree with taskkill")
             try:
-                subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, timeout=30)
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True,
+                               timeout=min(EXIT_WAIT, max(0.0, stop_end - clock())))
             except (OSError, subprocess.TimeoutExpired):  # no taskkill: the wait below still bounds the stop
                 pass
-    deadline = clock() + EXIT_WAIT
+    waited_from = clock()
+    end = min(waited_from + EXIT_WAIT, stop_end)
     if not exited:
         try:
-            proc.wait(timeout=EXIT_WAIT)
+            proc.wait(timeout=max(0.0, end - clock()))
         except (OSError, subprocess.TimeoutExpired):
             pass
     while terminated:
@@ -356,22 +383,22 @@ def _stop_job(proc, exited: bool, jobs, sleep, clock, warn) -> None:
         if active is None:
             warn("could not count the processes left in the escalation server's job object; not waiting for them")
             break
-        if clock() >= deadline:
-            warn(f"{active} processes of the escalation server are still running {EXIT_WAIT:g} s after the stop")
+        if clock() >= end:
+            warn(f"{active} processes of the escalation server are still running {end - waited_from:g} s after the stop")
             break
-        sleep(0.25)
+        sleep(min(0.25, max(0.0, end - clock())))
     if job is not None:
         jobs.close(job)
     proc.job, proc.job_closed = None, True
 
 
-def _kill_group_and_reap(proc, sleep, clock) -> bool:
+def _kill_group_and_reap(proc, sleep, clock, end) -> bool:
     """SIGKILL to the launcher's group while the unreaped launcher still holds its ID, then reap the launcher,
-    waiting at most 10 s for it to exit. True once it is reaped: from then on the group ID may be a stranger's."""
+    waiting at most until `end` for it to exit. True once it is reaped: from then on the group ID may be a
+    stranger's."""
     _signal_group(proc, _SIGKILL)
-    deadline = clock() + 10
-    while proc.poll() is None and clock() < deadline:
-        sleep(0.05)
+    while proc.poll() is None and clock() < end:
+        sleep(min(0.05, max(0.0, end - clock())))
     return proc.returncode is not None
 
 
@@ -383,7 +410,7 @@ def stop_tree(proc, *, jobs=_JOBS, group_alive=_group_alive,
 
     Waiting for the root alone is not enough: a model server's engine is a grandchild that can still
     hold the GPU memory for a moment after the root is gone, and the next Ollama model must find it free.
-    Each wait is bounded (EXIT_WAIT seconds for the tree to exit).
+    Each wait is bounded (EXIT_WAIT seconds for the tree to exit), and the whole stop by STOP_BUDGET.
 
     A launcher that already exited may have left the server running, so the tree is stopped then too. On Windows the
     job object of `launch` is terminated and waited for until it holds no running process; no remembered PID is
@@ -393,7 +420,7 @@ def stop_tree(proc, *, jobs=_JOBS, group_alive=_group_alive,
     ID, so the signals to the group cannot reach a stranger; it is reaped last. When the process table cannot be
     read, an exited launcher cannot be told from a live member, so the group gets SIGKILL and the launcher is reaped
     right after it, during the stop. That happens as soon as the loop that waits for the group finds the table
-    unreadable, or when the 30 s grace after SIGTERM ended without the launcher's exit being seen. The launcher is
+    unreadable, or when the 10 s grace after SIGTERM ended without the launcher's exit being seen. The launcher is
     checked again before every group signal: one that somebody else reaped gets no further group signal (its group ID
     may be reused), only a warning, also when that happens during the stop, and then the group is not waited for after
     the signals; if that is seen right after the descendants are listed, none of them is signalled either. The group
@@ -404,110 +431,115 @@ def stop_tree(proc, *, jobs=_JOBS, group_alive=_group_alive,
     no SIGKILL. The group gets SIGKILL once; only when the process table is lost after that SIGKILL it gets a second
     one right before the launcher is reaped.
 
-    The stop takes about 90 s at most: the launcher, a group member and a listed descendant are all stuck and the
-    table is lost late in the loop's 30 s wait, so the kill-and-reap adds 10 s after that wait and the descendants'
-    wait 10 s more. This leaves out the time `ps` itself takes where there is no `/proc`: each `ps` call may take up
-    to its 30 s timeout if it hangs."""
-    win = (os.name == "nt") if posix is None else not posix
-    exited = exit_code(proc, not win) is not None
-    if win:
-        _stop_job(proc, exited, jobs, sleep, clock, warn)
-        return
-    if getattr(proc, "returncode", None) is not None:
-        warn(_ALREADY_REAPED)
-        return
-    listed = [] if exited else posix_descendants(proc.pid)
-    if listed is None:
-        warn("could not list the escalation server's processes; stopping its process group only")
-    started = listed or {}  # the start time of each, read with the listing
-    group_left = lambda: group_alive(proc.pid) is not False  # None (cannot tell) counts as left
-
-    ours = [False]  # whether this function reaped the launcher
-    warned = [False]
-
-    def reaped_elsewhere():
-        """True when somebody else reaped the launcher, so its group ID may be a stranger's: warned about once.
-        `exit_code` is asked afresh every time, because asking also records in `proc.returncode` that somebody else
-        reaped the launcher."""
-        exit_code(proc, True)
-        if ours[0] or getattr(proc, "returncode", None) is None:
-            return False
-        if not warned[0]:
-            warned[0] = True
+    The whole stop takes at most STOP_BUDGET (20 s), `ps` calls included: every wait ends at the sooner of its own
+    end and the budget's end, each `ps` call is cut to the budget left, and none runs once it is spent."""
+    stop_end = clock() + STOP_BUDGET
+    global _ps_until, _ps_clock
+    old_ps_until, old_ps_clock = _ps_until, _ps_clock
+    _ps_until, _ps_clock = stop_end, clock
+    try:
+        win = (os.name == "nt") if posix is None else not posix
+        exited = exit_code(proc, not win) is not None
+        if win:
+            _stop_job(proc, exited, jobs, sleep, clock, warn, stop_end)
+            return
+        if getattr(proc, "returncode", None) is not None:
             warn(_ALREADY_REAPED)
-        return True
+            return
+        listed = [] if exited else posix_descendants(proc.pid)
+        if listed is None:
+            warn("could not list the escalation server's processes; stopping its process group only")
+        started = listed or {}  # the start time of each, read with the listing
+        group_left = lambda: group_alive(proc.pid) is not False  # None (cannot tell) counts as left
 
-    def signal_group(sig, reap=False):
-        """`sig` to the group, only while its ID is still ours; True when it was sent. With `reap` (SIGKILL only)
-        the launcher is reaped right after it. Every group signal goes through here, so each one is preceded by a
-        fresh look."""
-        if reaped_elsewhere():
-            return False
-        if reap:
-            ours[0] = _kill_group_and_reap(proc, sleep, clock)
-        else:
-            _signal_group(proc, sig)
-        return True
+        ours = [False]  # whether this function reaped the launcher
+        warned = [False]
 
-    def exit_wait(limit):  # does not reap: see `_exit_code`
-        end = clock() + limit
+        def reaped_elsewhere():
+            """True when somebody else reaped the launcher, so its group ID may be a stranger's: warned about once.
+            `exit_code` is asked afresh every time, because asking also records in `proc.returncode` that somebody
+            else reaped the launcher."""
+            exit_code(proc, True)
+            if ours[0] or getattr(proc, "returncode", None) is None:
+                return False
+            if not warned[0]:
+                warned[0] = True
+                warn(_ALREADY_REAPED)
+            return True
+
+        def signal_group(sig, reap=False):
+            """`sig` to the group, only while its ID is still ours; True when it was sent. With `reap` (SIGKILL only)
+            the launcher is reaped right after it. Every group signal goes through here, so each one is preceded by a
+            fresh look."""
+            if reaped_elsewhere():
+                return False
+            if reap:
+                ours[0] = _kill_group_and_reap(proc, sleep, clock, min(clock() + 10, stop_end))
+            else:
+                _signal_group(proc, sig)
+            return True
+
+        def exit_wait(limit):  # does not reap: see `_exit_code`
+            end = min(clock() + limit, stop_end)
+            while True:
+                seen = exit_code(proc, True) is not None
+                if seen or clock() >= end:
+                    return seen
+                sleep(min(0.05, max(0.0, end - clock())))
+
+        if reaped_elsewhere():  # its group ID may be a stranger's now, and so may the listed PIDs
+            started = {}
+        tree = list(started)
+        # asked right before each signal to a single process: its PID may be reused at any moment of the stop
+        same = lambda p: started[p] is not None and start_time(p) == started[p]
+
+        signal_group(signal.SIGTERM)
+        for pid in tree:
+            if started[pid] is None or same(pid):  # an unreadable start time still gets SIGTERM, never SIGKILL
+                kill(pid, signal.SIGTERM)
+        killed = sigkilled = False  # `killed`: SIGKILL came from `_kill_group_and_reap`; `sigkilled`: from either
+        if not exited and not exit_wait(10):  # SIGTERM was not enough
+            if group_alive(proc.pid) is None:
+                # The table cannot be read, so listing again cannot help: kill the group while its ID is still ours,
+                # then reap the launcher.
+                signal_group(_SIGKILL, reap=True)
+                killed = sigkilled = True
+            else:
+                sigkilled = True
+                signal_group(_SIGKILL)
+                # list again: a member that exited meanwhile may have its PID reused by now
+                again = posix_descendants(proc.pid)
+                for pid in tree:
+                    if again is not None and pid in again and same(pid):
+                        kill(pid, _SIGKILL)
+                exit_wait(10)
+        end = min(clock() + EXIT_WAIT, stop_end)
         while True:
-            seen = exit_code(proc, True) is not None
-            if seen or clock() >= end:
-                return seen
-            sleep(0.05)
-
-    if reaped_elsewhere():  # its group ID may be a stranger's now, and so may the listed PIDs
-        started = {}
-    tree = list(started)
-    # asked right before each signal to a single process: its PID may be reused at any moment of the stop
-    same = lambda p: started[p] is not None and start_time(p) == started[p]
-
-    signal_group(signal.SIGTERM)
-    for pid in tree:
-        if started[pid] is None or same(pid):  # an unreadable start time still gets SIGTERM, never SIGKILL
-            kill(pid, signal.SIGTERM)
-    killed = sigkilled = False  # `killed`: SIGKILL came from `_kill_group_and_reap`; `sigkilled`: from either
-    if not exited and not exit_wait(30):  # SIGTERM was not enough
-        if group_alive(proc.pid) is None:
-            # The table cannot be read, so listing again cannot help: kill the group while its ID is still ours,
-            # then reap the launcher.
-            signal_group(_SIGKILL, reap=True)
-            killed = sigkilled = True
-        else:
-            sigkilled = True
-            signal_group(_SIGKILL)
-            # list again: a member that exited meanwhile may have its PID reused by now
-            again = posix_descendants(proc.pid)
-            for pid in tree:
-                if again is not None and pid in again and same(pid):
-                    kill(pid, _SIGKILL)
-            exit_wait(10)
-    deadline = clock() + EXIT_WAIT
-    while True:
-        alive = group_alive(proc.pid)
-        if alive is None and not killed:
-            # This is reached only after the launcher's exit was seen, or after the grace period and a SIGKILL.
-            # Nothing tells the launcher from a live member: kill the group while its ID is still ours, then reap
-            # the launcher, so that only a live member can hold the wait open. A launcher that turns out to be
-            # reaped by someone else gets no signal.
-            signal_group(_SIGKILL, reap=True)
-            killed = sigkilled = True
             alive = group_alive(proc.pid)
-        if (alive is False and not any(pid_alive(p) for p in tree)) or clock() >= deadline:
-            break
-        sleep(0.25)
-    survivors = [p for p in tree if pid_alive(p) and same(p)]  # out of the group, or ignoring SIGTERM
-    reaped_elsewhere()  # warns also when no group signal is left to send
-    # A second SIGKILL changes nothing. The first goes out also when the launcher exited: its group ID is still ours.
-    stubborn = not sigkilled and group_left() and signal_group(_SIGKILL)
-    for pid in survivors:
-        if same(pid):  # again: the group check and the signal above take time
-            kill(pid, _SIGKILL)
-    deadline = clock() + 10
-    while ((stubborn and group_left()) or any(pid_alive(p) for p in survivors)) and clock() < deadline:
-        sleep(0.25)
-    proc.poll()  # reap the launcher now, after the group is done with
+            if alive is None and not killed:
+                # This is reached only after the launcher's exit was seen, or after the grace period and a SIGKILL.
+                # Nothing tells the launcher from a live member: kill the group while its ID is still ours, then reap
+                # the launcher, so that only a live member can hold the wait open. A launcher that turns out to be
+                # reaped by someone else gets no signal.
+                signal_group(_SIGKILL, reap=True)
+                killed = sigkilled = True
+                alive = group_alive(proc.pid)
+            if (alive is False and not any(pid_alive(p) for p in tree)) or clock() >= end:
+                break
+            sleep(min(0.25, max(0.0, end - clock())))
+        survivors = [p for p in tree if pid_alive(p) and same(p)]  # out of the group, or ignoring SIGTERM
+        reaped_elsewhere()  # warns also when no group signal is left to send
+        # A second SIGKILL changes nothing. The first goes out also when the launcher exited: its group ID is still ours.
+        stubborn = not sigkilled and group_left() and signal_group(_SIGKILL)
+        for pid in survivors:
+            if same(pid):  # again: the group check and the signal above take time
+                kill(pid, _SIGKILL)
+        end = min(clock() + 10, stop_end)
+        while ((stubborn and group_left()) or any(pid_alive(p) for p in survivors)) and clock() < end:
+            sleep(min(0.25, max(0.0, end - clock())))
+        proc.poll()  # reap the launcher now, after the group is done with
+    finally:
+        _ps_until, _ps_clock = old_ps_until, old_ps_clock
 
 
 def _signal_group(proc, sig) -> None:
@@ -528,6 +560,8 @@ class EscalationServer:
         self._base_url = None
         self.proc = None  # set only for a server this object started
         self._registered = False
+        self._hold = None
+        self.start_seconds = None  # seconds from the last launch until it answered or the start failed; evals resets it for each attempt
 
     def ensure_up(self, spec: str, settings: dict | None) -> None:
         """Make sure the server in `spec` answers before a call; start it if `settings` say how."""
@@ -535,35 +569,54 @@ class EscalationServer:
             return
         base_url = base_url_of(spec)
         _require_loopback(base_url, spec)
-        if self._answers(base_url):
+        if self.proc is not None and not deadline.holding(self._hold):  # its reserve is not held in this block
+            self._release_hold()  # one set aside for this block must not come back after it
+            self._hold = deadline.hold(SERVER_STOP_RESERVE)  # so its stop is paid for inside this attempt too
+        if not deadline.expired() and self._answers(base_url):  # past the deadline nothing is asked
             return
         self._base_url = base_url
         if self.proc is not None and _exit_code(self.proc) is not None:  # it died: stop what it left behind first
             old, self.proc = self.proc, None
-            self._stop(old)
-            self._wait_until_silent()  # a server still closing its socket would fail the relaunch
+            self._cleanup_begins()
+            try:
+                self._stop(old)
+                self._wait_until_silent()  # a server still closing its socket would fail the relaunch
+            finally:
+                self._release_hold()
+        launched_at = None
         if self.proc is None:  # never started, or it died: start it
             deadline.check()  # nothing is launched past the attempt's deadline; the stop above can take long
+            left = deadline.remaining()
+            if left is not None and left <= SERVER_STOP_RESERVE:  # its stop would not fit in the time left
+                raise deadline.AttemptTimeout(f"{left:g} s left, not more than the escalation server's stop "
+                                              f"reserve ({SERVER_STOP_RESERVE:g} s); the server was not started")
             if self._port_open(base_url):
                 raise InfrastructureError(f"something is already listening at {base_url} but does not answer "
                                           f"{base_url}/models with HTTP 200; the escalation server was not started")
+            launched_at = self._clock()
             try:
                 self.proc = self._launch(list(settings["start"]), self._log_path)
+                self._hold = deadline.hold(SERVER_STOP_RESERVE)
             except OSError as exc:
+                self.start_seconds = round(self._clock() - launched_at, 1)  # a launch that failed is a failed start too
                 self.proc = None
                 raise InfrastructureError(f"could not start the escalation server: {type(exc).__name__}: {exc}") from exc
             if not self._registered:  # the server is started again for each escalation; one exit hook is enough
                 self._register(self.shutdown)
                 self._registered = True
         try:
-            timeout = deadline.cap(settings["ready_timeout"])
-        except deadline.AttemptTimeout:
-            self.shutdown()  # the deadline passed during the launch: stop the server this object started
-            raise
-        self._wait_ready(base_url, timeout)
+            try:
+                timeout = deadline.cap(settings["ready_timeout"])
+            except deadline.AttemptTimeout:
+                self.shutdown()  # the deadline passed during the launch: stop the server this object started
+                raise
+            self._wait_ready(base_url, timeout, cut=timeout < settings["ready_timeout"])
+        finally:
+            if launched_at is not None:
+                self.start_seconds = round(self._clock() - launched_at, 1)
 
-    def _wait_ready(self, base_url: str, timeout: float) -> None:
-        deadline = self._clock() + timeout
+    def _wait_ready(self, base_url: str, timeout: float, cut: bool = False) -> None:
+        end = self._clock() + timeout
         while True:
             code = _exit_code(self.proc)
             # exit code 0 can be a launcher that left the server running
@@ -571,30 +624,48 @@ class EscalationServer:
                 self.shutdown()  # the launcher may have left the server running: stop what it left
                 raise InfrastructureError(f"the escalation server exited with code {code} before it answered "
                                           f"(output: {self._log_path})")
-            if self._answers(base_url):
+            if not deadline.expired() and self._answers(base_url):  # past the deadline its 3 s would eat the reserve
                 return
-            if self._clock() >= deadline:
+            if self._clock() >= end:
                 self.shutdown()
-                raise InfrastructureError(f"the escalation server did not answer within {timeout:g} s "
-                                          f"(output: {self._log_path})")
-            self._sleep(max(0.0, min(READY_INTERVAL, deadline - self._clock())))
+                message = f"the escalation server did not answer within {timeout:g} s (output: {self._log_path})"
+                if cut:  # the attempt's time limit ended the wait: the stop just released the reserve, so check it now
+                    raise deadline.AttemptTimeout(message)
+                raise InfrastructureError(message)
+            self._sleep(max(0.0, min(READY_INTERVAL, end - self._clock())))
 
     def shutdown(self) -> None:
         """Stop the server this object started; does nothing for one it did not start."""
         proc, self.proc = self.proc, None
         if proc is not None:
-            self._stop(proc)
-            self._wait_until_silent()
+            self._cleanup_begins()
+            try:
+                self._stop(proc)
+                self._wait_until_silent()
+            finally:
+                self._release_hold()
+
+    def _cleanup_begins(self) -> None:
+        """The work the server served is over: whether it ran into the reserved deadline is judged now, not after
+        the stop."""
+        if self._hold is not None:
+            deadline.cleanup(self._hold)
+
+    def _release_hold(self) -> None:
+        if self._hold is not None:
+            deadline.release(self._hold)
+        self._hold = None
 
     def _wait_until_silent(self) -> None:
         """Wait until nothing listens at the server's address, so its engine has released the GPU before Ollama loads
         a model."""
-        deadline = self._clock() + EXIT_WAIT
+        end = self._clock() + EXIT_WAIT
         while self._base_url and self._port_open(self._base_url):
-            if self._clock() >= deadline:
+            left = end - self._clock()
+            if left <= 0:
                 _warn(f"the escalation server at {self._base_url} still listens {EXIT_WAIT:g} s after it was stopped")
                 return
-            self._sleep(0.25)
+            self._sleep(min(0.25, left))
 
 
 SERVER = EscalationServer()

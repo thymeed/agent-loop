@@ -220,6 +220,7 @@ def make_llm(spec: str, options: dict | None = None):
         return ChatOpenAI(model=model,
                           base_url=base_url,
                           api_key="not-needed-for-a-local-server",
+                          max_retries=0,  # llm_call retries once itself, within the attempt's deadline
                           http_client=httpx.Client(trust_env=False, transport=DeadlineTransport()),
                           http_async_client=httpx.AsyncClient(trust_env=False),
                           openai_proxy=None)
@@ -254,19 +255,24 @@ def ollama_models_off_gpu(answered: str) -> list[str]:
     answer without the sizes, or `answered` not loaded), it raises OffGpuError, because the run
     must not go on unchecked."""
     import httpx
+    from . import deadline
     try:
         base = _ollama_base()
     except ValueError as exc:  # a malformed OLLAMA_HOST
         raise OffGpuError(f"could not check where Ollama's models run: OLLAMA_HOST: {exc}") from exc
     if base is None:
         raise OffGpuError("ollama_gpu_only is set but Ollama is not on this machine, so its GPU use cannot be checked")
+    limit = deadline.quick(5)
     try:
         # trust_env=False: same reason as the ChatOllama client, no proxy from the environment.
-        with httpx.Client(trust_env=False, timeout=5) as client:
+        with httpx.Client(trust_env=False, timeout=limit) as client:
             models = client.get(f"{base}/api/ps").raise_for_status().json()["models"]
         off = [m["name"] for m in models if int(m["size_vram"]) < int(m["size"])]
         loaded = [_tagged(m["name"]) for m in models]
     except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+        # a request cut to the time left can time out a moment before the clock reaches the deadline
+        if deadline.expired() or (limit < 5 and isinstance(exc, httpx.TimeoutException)):
+            raise deadline.AttemptTimeout("the attempt ran past its deadline during the GPU check") from exc
         raise OffGpuError(f"could not check where Ollama's models run: {type(exc).__name__}: {exc}") from exc
     if _tagged(answered) not in loaded:
         raise OffGpuError(f"{answered} was not loaded right after its call, so where it ran cannot be checked")
@@ -288,10 +294,14 @@ def unload_ollama_models() -> list[str]:
         if base is None:
             return unloaded
         # trust_env=False: same reason as the ChatOllama client, no proxy from the environment.
-        with httpx.Client(trust_env=False, timeout=deadline.quick(5)) as client:
-            loaded = [m["name"] for m in client.get(f"{base}/api/ps").json().get("models", [])]
+        with httpx.Client(trust_env=False) as client:
+            if deadline.expired():
+                return unloaded
+            loaded = [m["name"] for m in client.get(f"{base}/api/ps", timeout=deadline.quick(5)).json().get("models", [])]
             for name in loaded:
-                client.post(f"{base}/api/generate", json={"model": name, "keep_alive": 0}).raise_for_status()
+                if deadline.expired():
+                    return unloaded
+                client.post(f"{base}/api/generate", json={"model": name, "keep_alive": 0}, timeout=deadline.quick(5)).raise_for_status()
                 unloaded.append(name)
     except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
         pass

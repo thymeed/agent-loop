@@ -61,7 +61,7 @@ def _client() -> httpx.Client:
     client = httpx.Client(timeout=FETCH_TIMEOUT, follow_redirects=True)
     for transport in (client._transport, *client._mounts.values()):
         if transport is not None:  # None: NO_PROXY, the plain transport is used
-            deadline.cut_sockets(transport)
+            deadline.cut_sockets(transport, look_up_names=True)
     return client
 
 

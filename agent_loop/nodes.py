@@ -212,9 +212,9 @@ def escalate(s: State):
     if spec.partition(":")[0] == "ollama":
         resp = trace.llm_call("escalation", MODELS["escalation"], prompt)
     else:
-        SERVER.ensure_up(spec, CONFIG["escalation_server"])  # first, so a failed start leaves Ollama alone
-        unload_ollama_models()  # a server on this GPU needs the VRAM the idle Ollama models hold
         try:
+            SERVER.ensure_up(spec, CONFIG["escalation_server"])  # first, so a failed start leaves Ollama alone
+            unload_ollama_models()  # a server on this GPU needs the VRAM the idle Ollama models hold
             resp = trace.llm_call("escalation", MODELS["escalation"], prompt)
         finally:
             SERVER.shutdown()  # gives the GPU back to Ollama's next role; a server we did not start stays up
