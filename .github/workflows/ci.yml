@@ -26,19 +26,9 @@ jobs:
         with:
           node-version: "24"
       - run: python -m pip install -r requirements.txt -r requirements-openai.txt -c .github/constraints.txt
-      # temporary: prints process behaviour on the macOS runner, also when the install failed
-      - if: ${{ matrix.os == 'macos-latest' && !cancelled() }}
-        continue-on-error: true
-        timeout-minutes: 3
-        run: python .github/macos_probe.py
-      # on macOS these three run even when an earlier step failed
-      - if: ${{ success() || (matrix.os == 'macos-latest' && !cancelled()) }}
-        timeout-minutes: ${{ matrix.os == 'macos-latest' && 15 || 360 }}
-        run: python .github/run_tests.py blocking ${{ matrix.os == 'macos-latest' && '--durations=25 -vv -o faulthandler_timeout=120' || '' }}
-      - if: ${{ success() || (matrix.os == 'macos-latest' && !cancelled()) }}
-        run: node jstests/logic.test.js
-      - if: ${{ success() || (matrix.os == 'macos-latest' && !cancelled()) }}
-        run: python -m agent_loop.fixtures
+      - run: python .github/run_tests.py blocking
+      - run: node jstests/logic.test.js
+      - run: python -m agent_loop.fixtures
 
   # Installs langchain-openai, fails first if the import does not work, and runs the whole blocking
   # set with AGENT_LOOP_REQUIRE_OPENAI=1: an openai test cannot skip itself there.
