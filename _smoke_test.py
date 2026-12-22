@@ -560,8 +560,9 @@ def test_escalation_to_a_non_ollama_model_unloads_ollama_before_the_call():
 
 @contextlib.contextmanager
 def _resetting_port():
-    """A port on 127.0.0.1 that accepts each connection and resets it at once: a real network error,
-    without the ~2 s a refused connection costs on Windows."""
+    """A port on 127.0.0.1 that resets each connection once the client has sent something: a real network error,
+    without the ~2 s a refused connection costs on Windows. Reset any earlier, setting a socket option could fail
+    in httpcore, which then leaves its socket unclosed (the likely cause of such a warning on macOS)."""
     import socket, struct, threading
 
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -578,6 +579,7 @@ def _resetting_port():
                 continue  # the short timeout lets the wait end on every OS
             except OSError:
                 return  # a real socket error; the timeout is caught above
+            conn.recv(65536)
             conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
             conn.close()
 
@@ -590,6 +592,23 @@ def _resetting_port():
         stop.set()
         thread.join(timeout=5)
         listener.close()
+
+
+def test_the_resetting_port_resets_only_after_the_client_has_sent_something():
+    import socket
+    with _resetting_port() as port, socket.create_connection(("127.0.0.1", port), timeout=0.3) as client:
+        try:
+            got = client.recv(1)
+        except OSError as exc:
+            got = exc
+        assert isinstance(got, socket.timeout), repr(got)  # nothing sent yet: still connected
+        client.settimeout(30)
+        client.sendall(b"x")
+        try:
+            got = client.recv(1)
+        except OSError as exc:
+            got = exc
+        assert isinstance(got, ConnectionError), repr(got)
 
 
 def _fake_ollama(loaded, seen):
