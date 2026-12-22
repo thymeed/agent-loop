@@ -104,9 +104,11 @@ can have two). An eval attempt keeps 32 s back from its deadline (20 s, 10 s and
 is up that the attempt started or, once the attempt escalates, that an earlier attempt started and the loop still tracks,
 so the stop fits inside the attempt's time limit (see "Time limits" under Evals).
 
-On macOS, starting the server needs Python 3.13 or newer: older versions lack `os.waitid` there, which tells that the
-launcher exited without reaping it. Without it the loop does not start the server and the run ends with an
-`InfrastructureError`; a server you started yourself is still used.
+On macOS starting the server also works with Python 3.12. The loop reads that the launcher exited without reaping it
+with `waitid`: Python's `os.waitid` where it has it, else on macOS the C library's, through `ctypes`. If that call fails
+although the launcher is still the loop's own child, the launcher counts as still running and the loop warns once. On a
+system where neither is available the loop does not start the server and the run ends with an `InfrastructureError`; a
+server you started yourself is still used.
 
 The server's output goes to `runs/escalation-server.log`. The setting is off unless named. Your command holds a local
 path, so put it in `config.local.yaml` next to `config.yaml`; git ignores that file and the loop loads it by itself when

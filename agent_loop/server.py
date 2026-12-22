@@ -4,6 +4,7 @@
 PolyStrata and how long to wait for it. A server that already answers is never touched, started or stopped.
 """
 import atexit
+import ctypes
 import os
 import signal
 import subprocess
@@ -132,11 +133,11 @@ _CREATE_SUSPENDED = 0x00000004  # Windows: the process starts with its first thr
 def launch(argv: list[str], log_path: Path, *, jobs=_JOBS):
     """Start `argv` in its own process group, its output appended to `log_path`. On Windows it starts
     suspended, is put in a job object (`proc.job`), which `stop_tree` terminates, and only then runs,
-    so everything it starts is in the job. On POSIX it needs `os.waitid` (see `_exit_code`) and refuses without it,
-    before it makes anything."""
-    if os.name != "nt" and not hasattr(os, "waitid"):
-        raise InfrastructureError("starting the escalation server needs os.waitid, which Python has on macOS from "
-                                  "3.13; use a newer Python, or start the server yourself")
+    so everything it starts is in the job. On POSIX it needs `waitid` (see `_waitid`): without `os.waitid` and without
+    the C library's on macOS it refuses, before it makes anything."""
+    if os.name != "nt" and not hasattr(os, "waitid") and _libc_waitid() is None:
+        raise InfrastructureError("starting the escalation server needs waitid, which this Python does not have here; "
+                                  "use a newer Python, or start the server yourself")
     log_path.parent.mkdir(parents=True, exist_ok=True)
     group = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | _CREATE_SUSPENDED} if os.name == "nt"
              else {"start_new_session": True})
@@ -244,14 +245,52 @@ _WNOHANG = getattr(os, "WNOHANG", 1)
 _WNOWAIT = getattr(os, "WNOWAIT", 0x01000000)
 _CLD_KILLED = getattr(os, "CLD_KILLED", 2)
 _CLD_DUMPED = getattr(os, "CLD_DUMPED", 3)
+# Apple's values for the C library's `waitid`, used on macOS without `os.waitid`; WNOWAIT differs from Linux's
+_DARWIN_P_PID, _DARWIN_WNOHANG, _DARWIN_WEXITED, _DARWIN_WNOWAIT = 1, 0x1, 0x4, 0x20
+
+
+class _SigInfo(ctypes.Structure):
+    """The start of Apple's siginfo_t (104 bytes in all); the rest is room to spare."""
+    _fields_ = [("si_signo", ctypes.c_int), ("si_errno", ctypes.c_int), ("si_code", ctypes.c_int),
+                ("si_pid", ctypes.c_int), ("si_uid", ctypes.c_uint), ("si_status", ctypes.c_int),
+                ("rest", ctypes.c_byte * 256)]
+
+
+def _libc_waitid():
+    """The C library's `waitid` on macOS; None on another platform or when it cannot be found."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        call = ctypes.CDLL(None, use_errno=True).waitid
+    except (OSError, AttributeError):
+        return None
+    call.argtypes = [ctypes.c_int, ctypes.c_uint, ctypes.POINTER(_SigInfo), ctypes.c_int]
+    call.restype = ctypes.c_int
+    return call
+
+
+def _waitid(pid: int) -> tuple[int, int] | None:
+    """(si_code, si_status) of the exited child `pid`, None while it runs; it is not reaped. Raises OSError on an error,
+    ChildProcessError when `pid` is not our child. `os.waitid` is looked up at call time; Python has it on macOS only
+    from 3.13, so there the C library's is called without it."""
+    call = None if hasattr(os, "waitid") else _libc_waitid()
+    if call is None:  # with neither, `os.waitid` raises AttributeError
+        info = os.waitid(_P_PID, pid, _WEXITED | _WNOHANG | _WNOWAIT)
+        return None if info is None else (info.si_code, info.si_status)
+    info = _SigInfo()
+    if call(_DARWIN_P_PID, pid, ctypes.byref(info), _DARWIN_WEXITED | _DARWIN_WNOHANG | _DARWIN_WNOWAIT) != 0:
+        number = ctypes.get_errno()
+        raise OSError(number, os.strerror(number))
+    return None if info.si_pid == 0 else (info.si_code, info.si_status)
 
 
 def _exit_code(proc, posix: bool | None = None) -> int | None:
     """The exit code of `proc`, None while it runs. On POSIX this does not reap it: the unreaped launcher keeps
-    its PID and process group ID reserved, so a signal to the group cannot reach a stranger's group. `os.waitid` is
-    looked up at call time and answers for our own child only; `launch` refuses to start a server without it. When
-    it says the PID is not our child (someone else reaped the launcher), `poll()` records that in `proc.returncode`.
-    A missing `os.waitid` is an error here, not a reason to call `poll()`, which would reap the launcher."""
+    its PID and process group ID reserved, so a signal to the group cannot reach a stranger's group. `_waitid` answers
+    for our own child only; `launch` refuses to start a server without it. When it says the PID is not our child
+    (someone else reaped the launcher), `poll()` records that in `proc.returncode`. Any other error of it counts as
+    still running, warned about once per launcher. Neither that nor a missing `waitid` (an error here) is a reason to
+    call `poll()`, which would reap the launcher."""
     if posix is None:
         posix = os.name != "nt"
     if not posix:
@@ -259,12 +298,19 @@ def _exit_code(proc, posix: bool | None = None) -> int | None:
     if getattr(proc, "returncode", None) is not None:
         return proc.returncode
     try:
-        info = os.waitid(_P_PID, proc.pid, _WEXITED | _WNOHANG | _WNOWAIT)
-    except OSError:  # not our child (ChildProcessError): Popen's own answer
+        info = _waitid(proc.pid)
+    except ChildProcessError:  # not our child: Popen's own answer
         return proc.poll()
+    except OSError as exc:
+        if not getattr(proc, "exit_unreadable", False):
+            proc.exit_unreadable = True
+            _warn(f"cannot read whether the escalation server's launcher has exited ({exc}); it is treated as still "
+                  "running")
+        return None
     if info is None:
         return None
-    return -info.si_status if info.si_code in (_CLD_KILLED, _CLD_DUMPED) else info.si_status
+    code, status = info
+    return -status if code in (_CLD_KILLED, _CLD_DUMPED) else status
 
 
 def _posix_descendants(pid: int) -> dict[int, str | None] | None:
