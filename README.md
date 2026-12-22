@@ -425,27 +425,26 @@ harness checks first).
   most, the wait until nothing listens at its address, 10 s, and 2 s for its last port check, which
   takes up to 1 s for each address the server's name has; see "Starting the server on demand"); the
   server is not started when no more than that is left, and its readiness is not asked once the
-  deadline with those 32 s held has arrived. While a test container runs, 21 s are kept back
-  (`docker kill` and `docker rm -f`, 10 s each, and the 1 s pause between them; a test run is not
-  started when no more than that is left). So the attempt's own work is cut that much earlier and the cleanup still ends
-  by the limit. Work cut that way ends the attempt: when that earlier deadline has arrived by the
-  time the cleanup begins, the time kept back is not given back and the attempt counts as `timeout`;
-  work that ended before it keeps the time left, even when its cleanup runs past that deadline. The
-  timeouts of the short local checks are cut to the time left. They hold for each step (connecting,
-  each read), not for the whole check, so an answer that comes in pieces can take longer: the
-  `ollama_gpu_only` check after a call (5 s, skipped once the deadline has passed), the Ollama unload
-  before an `openai:` escalation (5 s, no request sent once the deadline has passed), the check
-  whether the escalation server answers (3 s) and the check that nothing else listens at its address
-  before it is started (1 s for each address the server's name has). The `openai` client makes no
-  retries of its own (`max_retries=0`), and the arXiv fetch looks up the host's address in a
-  background thread whose wait stops at the deadline, then tries each address in turn, moving on
-  from one that refuses or times out. Each attempt in which
-  the loop started the escalation server records `server_start_seconds`, how long that start took
-  (also one that failed), and before the first attempt `evals.py` warns when
-  `escalation_server.ready_timeout` is at least half of `--attempt-limit`, since a slow start can
-  then use up most of an attempt. An attempt counts as escalated once its escalation call has
-  started, even if that call then fails or is cut, so older reports can show fewer escalations for
-  attempts that ended in an error.
+  deadline with those 32 s held has arrived. While a test container runs, 22 s are kept back
+  (`docker kill` and `docker rm -f`, 10 s each, the 1 s pause between them, and 1 s to spare; a test
+  run is not started when no more than that is left). So the attempt's own work is cut that much
+  earlier and the cleanup still ends by the limit. Work cut that way ends the attempt: when that
+  earlier deadline has arrived by the time the cleanup begins, the time kept back is not given back
+  and the attempt counts as `timeout`; work that ended before it keeps the time left, even when its
+  cleanup runs past that deadline. The timeouts of the short local checks are cut to the time left.
+  They hold for each step (connecting, each read), not for the whole check, so an answer that comes
+  in pieces can take longer: the `ollama_gpu_only` check after a call (5 s, skipped once the
+  deadline has passed), the Ollama unload before an `openai:` escalation (5 s, no request sent once
+  the deadline has passed), the check whether the escalation server answers (3 s) and the check that
+  nothing else listens at its address before it is started (1 s for each address the server's name
+  has). The `openai` client makes no retries of its own (`max_retries=0`), and the arXiv fetch looks
+  up the host's address in a background thread whose wait stops at the deadline, then tries each
+  address in turn, moving on from one that refuses or times out. Each attempt in which the loop
+  started the escalation server records `server_start_seconds`, how long that start took (also one
+  that failed), and before the first attempt `evals.py` warns when `escalation_server.ready_timeout`
+  is at least half of `--attempt-limit`, since a slow start can then use up most of an attempt. An
+  attempt counts as escalated once its escalation call has started, even if that call then fails or
+  is cut, so older reports can show fewer escalations for attempts that ended in an error.
 - **Experiments are small patches.** `AGENT_LOOP_CONFIG` names a YAML file layered over
   `config.yaml` (models and `model_options` merge key by key), so it holds only the difference.
   `experiments/` has `control` (the current `config.yaml`), `think-default` (the escalation

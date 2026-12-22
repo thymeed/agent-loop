@@ -61,7 +61,7 @@ def _docker_cmd(name: str) -> list[str]:
 
 
 DOCKER_STOP_TIMEOUT = 10  # seconds for each docker command that stops a container
-CONTAINER_STOP_RESERVE = 2 * DOCKER_STOP_TIMEOUT + 1  # docker kill, the 1 s pause, docker rm -f
+CONTAINER_STOP_RESERVE = 2 * DOCKER_STOP_TIMEOUT + 2  # docker kill, the 1 s pause, docker rm -f, 1 s to spare
 
 
 def stop_container(name: str) -> None:

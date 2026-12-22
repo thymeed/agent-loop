@@ -2134,6 +2134,7 @@ def test_stop_constants_are_ten_seconds_and_the_budget_twenty():
     assert server.EXIT_WAIT == 10.0
     assert server.PS_TIMEOUT == 10.0
     assert checks.DOCKER_STOP_TIMEOUT == 10
+    assert checks.CONTAINER_STOP_RESERVE == 2 * checks.DOCKER_STOP_TIMEOUT + 2 == 22
     assert server.STOP_BUDGET == 20.0
     assert server.SERVER_STOP_RESERVE == server.STOP_BUDGET + server.EXIT_WAIT + 2 == 32.0
 
@@ -9220,7 +9221,7 @@ def test_project_test_limit_is_taken_after_the_self_check_and_the_image_build():
 
         ws = _SCRATCH / "deadline-sandbox-late" / str(advance)
         ws.mkdir(parents=True, exist_ok=True)
-        with mock.patch.object(deadline, "_clock", lambda: now[0]), deadline.until(126), _docker_mode():
+        with mock.patch.object(deadline, "_clock", lambda: now[0]), deadline.until(127), _docker_mode():
             with mock.patch.object(sandbox.subprocess, "run", fake_run):
                 if want is None:
                     try:
@@ -9249,7 +9250,7 @@ def test_docker_test_run_keeps_the_container_stop_reserve():
             mock.patch.object(checks, "TEST_TIMEOUT", 1000), _docker_mode():
         with mock.patch.object(checks.subprocess, "run", fake_run):
             checks._execute("print(1)")
-        assert seen == [79], seen
+        assert seen == [78], seen
         assert deadline.remaining() == 100
 
 
@@ -9259,7 +9260,8 @@ def test_docker_test_run_is_not_started_when_only_the_reserve_is_left():
     def fake_run(cmd, **kw):
         raise AssertionError("subprocess.run must not be called")
 
-    with mock.patch.object(deadline, "_clock", lambda: 100.0), deadline.until(120), \
+    with mock.patch.object(deadline, "_clock", lambda: 100.0), \
+            deadline.until(100 + checks.CONTAINER_STOP_RESERVE), \
             mock.patch.object(checks, "TEST_TIMEOUT", 1000), _docker_mode():
         with mock.patch.object(checks.subprocess, "run", fake_run):
             try:
@@ -9289,7 +9291,7 @@ def test_project_test_run_keeps_the_container_stop_reserve():
         with mock.patch.object(sandbox.subprocess, "run", fake_run):
             sandbox.run_project_tests(ws, "pytest", [])
     runs = [timeout for cmd, timeout in seen if cmd == ["docker", "run"]]
-    assert runs == [79], seen
+    assert runs == [78], seen
 
 def test_project_test_run_is_not_started_when_only_the_reserve_is_left():
     from agent_loop import deadline
@@ -9324,7 +9326,7 @@ def test_run_attempt_counts_a_test_run_cut_by_the_container_reserve_as_a_timeout
 
     spec = SimpleNamespace(task="x", tests=[], kind="code", query=None, max_papers=None,
                            project=None, test_command=None, requirements=[], protected=[])
-    for name, ends_at, cut in (("the reserve cut the run", 179.0, True),
+    for name, ends_at, cut in (("the reserve cut the run", 178.0, True),
                                ("the run ended before the cut", 150.0, False)):
         for runner in ("project", "code"):
             now = [100.0]
@@ -9359,7 +9361,7 @@ def test_run_attempt_counts_a_test_run_cut_by_the_container_reserve_as_a_timeout
                     mock.patch.object(evals, "run", fake_graph):
                 r = evals.run_attempt("t", spec, 1, "stamp", out_dir, None, deadline_at=200)
             runs = [timeout for cmd, timeout in seen if cmd == ["docker", "run"]]
-            assert runs == [79], (name, runner, seen)  # 100 s left, 21 s of it kept for the container stop
+            assert runs == [78], (name, runner, seen)  # 100 s left, 22 s of it kept for the container stop
             assert (r["result"] == "timeout") is cut, (name, runner, r)
 
 
@@ -9373,7 +9375,7 @@ def test_test_run_that_ends_in_time_keeps_its_time_even_when_the_container_stop_
             if list(cmd[:2]) == ["docker", "image"]:
                 return SimpleNamespace(returncode=0, stdout="", stderr="")
             if list(cmd[:2]) == ["docker", "run"]:
-                now[0] = 130.0  # the run's own 30 s limit, well before the moved deadline at 179
+                now[0] = 130.0  # the run's own 30 s limit, well before the moved deadline at 178
                 raise subprocess.TimeoutExpired(cmd, kw["timeout"])
             if list(cmd[:2]) == ["docker", "kill"]:
                 now[0] = 185.0  # a slow stop that runs past the moved deadline
@@ -9393,6 +9395,35 @@ def test_test_run_that_ends_in_time_keeps_its_time_even_when_the_container_stop_
             assert not deadline.expired() and deadline.remaining() == 15, (runner, deadline.remaining())
 
 
+def test_slowest_container_stop_ends_a_second_before_the_attempts_deadline():
+    from agent_loop import deadline
+
+    for runner in ("project", "code"):
+        now = [100.0]
+        seen = []
+
+        def fake_run(cmd, **kw):
+            seen.append(cmd[1])
+            if cmd[1] == "image":
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+            now[0] += kw["timeout"]  # the run, the kill and the rm each take all the time they may
+            raise subprocess.TimeoutExpired(cmd, kw["timeout"])
+
+        ws = _SCRATCH / "deadline-slowest-stop"
+        ws.mkdir(parents=True, exist_ok=True)
+        with mock.patch.object(deadline, "_clock", lambda: now[0]), deadline.until(200), \
+                mock.patch.dict(sandbox.CONFIG, {"project_test_timeout": 1000}), \
+                mock.patch.object(checks, "TEST_TIMEOUT", 1000), _docker_mode(), \
+                mock.patch.object(checks.time, "sleep", lambda s: now.__setitem__(0, now[0] + s)), \
+                mock.patch.object(sandbox.subprocess, "run", fake_run):
+            if runner == "project":
+                sandbox.run_project_tests(ws, "pytest", [])
+            else:
+                checks.run_tests("x = 1", ["assert x == 1"])
+        assert seen[-3:] == ["run", "kill", "rm"], (runner, seen)
+        assert now[0] == 199.0, (runner, now[0])
+
+
 def test_sandbox_self_check_cut_by_the_container_reserve_ends_the_attempt():
     from agent_loop import deadline
 
@@ -9409,7 +9440,7 @@ def test_sandbox_self_check_cut_by_the_container_reserve_ends_the_attempt():
             mock.patch.object(checks.subprocess, "run", fake_run):
         ok, why = checks.verify_sandbox()
         assert not ok and "self-check timed out" in why, why
-        assert checks._VERIFIED is False and now[0] == 179.0, (checks._VERIFIED, now[0])
+        assert checks._VERIFIED is False and now[0] == 178.0, (checks._VERIFIED, now[0])
         try:
             deadline.check()
         except deadline.AttemptTimeout:
@@ -9965,7 +9996,7 @@ def test_docker_commands_around_a_test_run_cannot_wait_forever():
     ws = _SCRATCH / "docker-waits"
     ws.mkdir(parents=True, exist_ok=True)
     stop = checks.DOCKER_STOP_TIMEOUT
-    for at, look, run in ((None, sandbox.INSPECT_TIMEOUT, checks.CONFIG["project_test_timeout"]), (126, 26, 5)):
+    for at, look, run in ((None, sandbox.INSPECT_TIMEOUT, checks.CONFIG["project_test_timeout"]), (127, 27, 5)):
         seen.clear()
         with mock.patch.object(deadline, "_clock", lambda: 100.0), deadline.until(at), _docker_mode(), \
                 mock.patch.object(checks.time, "sleep", lambda s: None), mock.patch.object(sandbox.subprocess, "run", fake_run):
