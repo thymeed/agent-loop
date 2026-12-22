@@ -7268,20 +7268,28 @@ def test_the_image_build_ends_by_verifying_the_pytest_set():
 
 
 def _copy_pytest_set(root, dest=None):
-    """A copy of this venv's pytest set laid out as RECORD describes it, plus a constraints file for it."""
+    """A copy of this venv's pytest set laid out as RECORD describes it, plus a constraints file for it. The bulk of
+    pygments is left out, of its RECORD too: most of the set's files, slow to read the first time on Windows."""
     import csv, importlib.metadata as md, os, pathlib, shutil
     # RECORD rows may climb out of site-packages (console scripts), so the default leaves room for that
     site = pathlib.Path(dest) if dest else root / "d" / "d" / "d" / "site"
     constraints, lines = root / "constraints.txt", []
+    left_out = ("pygments/lexers/", "pygments/styles/", "pygments/formatters/")
     for name in ["pytest", "pluggy", "iniconfig", "packaging", "pygments"]:
         dist = md.distribution(name)
         lines.append(f"{name}=={dist.version}")
-        for row in csv.reader(dist.read_text("RECORD").splitlines()):
+        rows = list(csv.reader(dist.read_text("RECORD").splitlines()))
+        kept = [row for row in rows if not row[0].startswith(left_out)]
+        for row in kept:
             src = pathlib.Path(dist.locate_file(row[0]))
             if src.is_file():
                 dst = pathlib.Path(os.path.normpath(site / row[0]))
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(src, dst)
+        if len(kept) < len(rows):
+            record = next(site / row[0] for row in kept if row[0].endswith(".dist-info/RECORD"))
+            with open(record, "w", encoding="utf-8", newline="") as out:
+                csv.writer(out, lineterminator="\n").writerows(kept)
     constraints.parent.mkdir(parents=True, exist_ok=True)
     constraints.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return site, constraints
