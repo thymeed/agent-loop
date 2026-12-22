@@ -5,6 +5,7 @@ One line per fact, raw values only. Always exits 0.
 
 import collections
 import contextlib
+import ctypes
 import errno
 import os
 import platform
@@ -390,9 +391,54 @@ def children():
         ps_rows("children", f"pid {pid}", [pid])  # shows whether it is ours or a reused PID
 
 
+def reaped_first():
+    """The child is reaped before its exit event is read: does the event still come?"""
+    with new_queue() as queue, waiter(3) as process:
+        watch(queue, process.pid)
+        process.stdin.close()
+        attempt("reaped-first", "waitpid", lambda: reap(process))
+        attempt("reaped-first", "event after the reap", lambda: read(queue))
+
+
+def libc_waitid():
+    """waitid from the C library, which Python 3.12 does not offer on macOS: read an exit without reaping it."""
+    if sys.platform != "darwin":  # the struct and the constants below are Apple's
+        raise OSError("macOS only")
+    libc = ctypes.CDLL(None, use_errno=True)
+    p_pid, wnohang, wexited, wnowait = 1, 0x1, 0x4, 0x20
+
+    class SigInfo(ctypes.Structure):
+        _fields_ = [("si_signo", ctypes.c_int), ("si_errno", ctypes.c_int), ("si_code", ctypes.c_int),
+                    ("si_pid", ctypes.c_int), ("si_uid", ctypes.c_uint), ("si_status", ctypes.c_int),
+                    ("rest", ctypes.c_byte * 256)]  # larger than the real struct on purpose
+
+    libc.waitid.argtypes = [ctypes.c_int, ctypes.c_uint, ctypes.POINTER(SigInfo), ctypes.c_int]
+    libc.waitid.restype = ctypes.c_int
+
+    def ask(pid):
+        info = SigInfo()
+        if libc.waitid(p_pid, pid, ctypes.byref(info), wexited | wnohang | wnowait) != 0:
+            number = ctypes.get_errno()
+            raise OSError(number, os.strerror(number))
+        return f"pid {info.si_pid}, code {info.si_code}, status {info.si_status}"
+
+    for label, sig in (("exit 3", None), ("SIGKILL", signal.SIGKILL)):
+        with waiter(3) as process:
+            attempt("libc-waitid", f"{label} running", lambda: ask(process.pid))
+            if sig:
+                process.send_signal(sig)
+            else:
+                process.stdin.close()
+            time.sleep(0.5)
+            attempt("libc-waitid", f"{label} exited", lambda: ask(process.pid))
+            attempt("libc-waitid", f"{label} asked again", lambda: ask(process.pid))
+            attempt("libc-waitid", f"{label} waitpid", lambda: reap(process))
+            attempt("libc-waitid", f"{label} after the reap", lambda: ask(process.pid))
+
+
 def main():
     sections = [versions, status, gate, zombie, group, non_child, consumed, order,
-                second_register, inheritance, ps, hostname, children]
+                second_register, reaped_first, libc_waitid, inheritance, ps, hostname, children]
     for section in sections:
         try:
             section()
