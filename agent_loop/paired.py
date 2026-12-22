@@ -102,6 +102,10 @@ def format_paired(a: dict, b: dict, boot: int = BOOTSTRAP, seed: int = SEED) -> 
             notes.append(f"report {label} is not finished (a run that stopped early)")
         elif report.get("stopped"):
             notes.append(f"report {label} was cut by the run limit (its last attempt was cut)")
+    limits = [report.get("attempt_limit") for report in (a, b)]
+    if limits[0] != limits[1]:
+        shown = ["none" if v is None else f"{v:g} s" for v in limits]
+        notes.append(f"the reports have different attempt limits (A: {shown[0]}, B: {shown[1]}), so their pass rates are not comparable")
     if matched["only_a"] or matched["only_b"]:
         notes.append(f"{matched['only_a']} attempt(s) only in A and {matched['only_b']} only in B are left out")
     head = (f"{'task':16s} {'pairs':>5s} {'A rate':>7s} {'B rate':>7s} {'change B-A':>11s} "

@@ -643,6 +643,64 @@ def test_unload_ollama_models_asks_ollama_to_drop_each_loaded_model():
         assert config.unload_ollama_models() == []
 
 
+def test_unload_stops_at_the_deadline():
+    import httpx
+    from agent_loop import config, deadline
+    now = [100.0]
+    calls = []
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def get(self, *args, **kwargs):
+            calls.append(("get", kwargs["timeout"]))
+            now[0] = 111.0
+            return type("Resp", (), {"json": lambda self: {"models": [{"name": "a"}, {"name": "b"}]}})()
+        def post(self, *args, **kwargs):
+            calls.append(("post", kwargs["timeout"]))
+            return type("Resp", (), {"raise_for_status": lambda self: None})()
+
+    with mock.patch.object(deadline, "_clock", lambda: now[0]), \
+            mock.patch.dict(os.environ, {"OLLAMA_HOST": "http://127.0.0.1:11434"}), \
+            mock.patch.object(httpx, "Client", FakeClient), \
+            deadline.until(110):
+        assert config.unload_ollama_models() == []
+    assert calls == [("get", 5)]
+
+
+def test_unload_gives_each_request_a_fresh_timeout_cut_to_the_time_left():
+    import httpx
+    from agent_loop import config, deadline
+    now = [100.0]
+    calls = []
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def get(self, *args, **kwargs):
+            calls.append(("get", kwargs["timeout"]))
+            now[0] = 107.0
+            return type("Resp", (), {"json": lambda self: {"models": [{"name": "a"}, {"name": "b"}]}})()
+        def post(self, *args, **kwargs):
+            calls.append(("post", kwargs["timeout"]))
+            return type("Resp", (), {"raise_for_status": lambda self: None})()
+
+    with mock.patch.object(deadline, "_clock", lambda: now[0]), \
+            mock.patch.dict(os.environ, {"OLLAMA_HOST": "http://127.0.0.1:11434"}), \
+            mock.patch.object(httpx, "Client", FakeClient), \
+            deadline.until(110):
+        assert config.unload_ollama_models() == ["a", "b"]
+    assert calls == [("get", 5), ("post", 3), ("post", 3)]
+
+
 class _FakeProc:
     """What a launcher returns: poll() is None while it runs, else the exit code."""
     pid = 2 ** 22 + 1  # above the highest PID Linux gives out, so the real `os.waitid` says "not our child"
@@ -741,6 +799,50 @@ def test_escalation_server_starts_when_down_waits_until_ready_and_stops_only_its
         fake.close()
 
 
+def test_escalation_server_records_how_long_its_start_took():
+    from agent_loop.server import InfrastructureError
+    fake = _FakeModelServer(statuses=[503, 503])  # loading: two "not ready" before it answers
+    started, stops = [], []
+
+    def launcher(argv, log_path):
+        started.append(argv)
+        fake.start()
+        return _FakeProc()
+    try:
+        server = _escalation_server(fake, launcher=launcher, stops=stops)
+        spec = _SPEC.format(url=fake.url)
+        server.ensure_up(spec, _SETTINGS)
+        assert server.start_seconds == 2.0, server.start_seconds  # two waits of READY_INTERVAL, 1 s each
+        server.ensure_up(spec, _SETTINGS)  # it answers now: not started a second time
+        assert server.start_seconds == 2.0, server.start_seconds
+        fresh = _escalation_server(fake, launcher=launcher, stops=[])  # the fake answers now: nothing is launched
+        fresh.ensure_up(spec, _SETTINGS)
+        assert fresh.start_seconds is None, fresh.start_seconds
+        # the server it started stops answering while its process runs: a wait, not a launch; the value stays
+        fake.up = False
+        try:
+            server.ensure_up(spec, _SETTINGS)
+            raise AssertionError("a server that stopped answering was accepted")
+        except InfrastructureError as exc:
+            assert "did not answer within 30 s" in str(exc), exc
+        assert len(started) == 1, started
+        assert server.start_seconds == 2.0, server.start_seconds
+        # a start that fails (it never answers) still records how long it took: the whole ready_timeout
+        never = _FakeModelServer()
+        failed = _escalation_server(never, launcher=lambda a, p: _FakeProc(), stops=[])
+        try:
+            failed.ensure_up(_SPEC.format(url=never.url), _SETTINGS)
+            raise AssertionError("a server that never answered was accepted")
+        except InfrastructureError as exc:
+            assert "did not answer within 30 s" in str(exc), exc
+        finally:
+            never.close()
+        assert failed.start_seconds == 30.0, failed.start_seconds
+    finally:
+        server.shutdown()  # release its stop reserve, or later tests see too little time left
+        fake.close()
+
+
 def test_escalation_server_started_by_the_owner_is_left_alone():
     fake = _FakeModelServer()
     fake.start()
@@ -803,6 +905,7 @@ def test_escalation_server_failed_start_is_an_infrastructure_error():
     try:
         server = _escalation_server(ready, launcher=lambda a, p: ready.start() or _FakeProc(code=0), stops=[])
         server.ensure_up(spec_for(ready), _SETTINGS)
+        server.shutdown()
     finally:
         ready.close()
 
@@ -834,6 +937,7 @@ def test_escalation_server_is_started_again_when_it_died_and_stopped_when_the_pr
         server.shutdown()
         server.ensure_up(spec, _SETTINGS)
         assert len(registered) == 1, registered  # each start does not add another exit hook
+        server.shutdown()
     finally:
         fake.close()
 
@@ -998,6 +1102,83 @@ def test_escalation_starts_the_server_first_then_unloads_ollama_then_calls():
             agent_nodes.MODELS.pop("escalation", None)
         else:
             agent_nodes.MODELS["escalation"] = saved
+
+
+def test_escalate_stops_the_server_when_the_unload_raises():
+    events = []
+
+    class Recorder:
+        def invoke(self, _msg):
+            events.append("call")
+            return SimpleNamespace(content=GOOD, usage_metadata={"input_tokens": 1, "output_tokens": 1, "total_tokens": 2})
+
+    class FakeServer:
+        def __init__(self, fail=False):
+            self.fail = fail
+            self.stops = 0
+
+        def ensure_up(self, spec, settings):
+            events.append(("server", spec, settings))
+            if self.fail:
+                raise InfrastructureError("did not answer")
+
+        def shutdown(self):
+            self.stops += 1
+
+    def boom():
+        raise RuntimeError("boom")
+
+    spec, settings = "openai:big@http://127.0.0.1:8080/v1", {"start": ["x.bat"], "ready_timeout": 5}
+    state = {"task": "is_palindrome", "plan": "1. Do it"}
+    saved = agent_nodes.MODELS.get("escalation")
+    try:
+        agent_nodes.MODELS["escalation"] = Recorder()
+        server = FakeServer()
+        with mock.patch.dict(agent_nodes.CONFIG["models"], {"escalation": spec}), \
+                mock.patch.dict(agent_nodes.CONFIG, {"escalation_server": settings}), \
+                mock.patch.object(agent_nodes, "unload_ollama_models", boom), \
+                mock.patch.object(agent_nodes, "SERVER", server):
+            try:
+                agent_nodes.escalate(state)
+                raise AssertionError("the unload error was ignored")
+            except RuntimeError:
+                pass
+        assert server.stops == 1, server.stops
+        assert "call" not in events, events
+    finally:
+        if saved is None:
+            agent_nodes.MODELS.pop("escalation", None)
+        else:
+            agent_nodes.MODELS["escalation"] = saved
+
+def test_escalate_stops_the_server_when_its_start_raises():
+    events = []
+
+    class FakeServer:
+        def __init__(self):
+            self.stops = 0
+
+        def ensure_up(self, spec, settings):
+            events.append("server")
+            raise RuntimeError("an unexpected error during the start")
+
+        def shutdown(self):
+            self.stops += 1
+
+    spec, settings = "openai:big@http://127.0.0.1:8080/v1", {"start": ["x.bat"], "ready_timeout": 5}
+    state = {"task": "is_palindrome", "plan": "1. Do it"}
+    server = FakeServer()
+    with mock.patch.dict(agent_nodes.CONFIG["models"], {"escalation": spec}), \
+            mock.patch.dict(agent_nodes.CONFIG, {"escalation_server": settings}), \
+            mock.patch.object(agent_nodes, "unload_ollama_models", lambda: events.append("unload") or []), \
+            mock.patch.object(agent_nodes, "SERVER", server):
+        try:
+            agent_nodes.escalate(state)
+            raise AssertionError("the start error was swallowed")
+        except RuntimeError:
+            pass
+    assert server.stops == 1, server.stops
+    assert events == ["server"], events  # nothing unloaded, no call made
 
 
 def test_escalation_stops_the_server_after_the_call_so_ollama_gets_the_gpu_back():
@@ -1189,6 +1370,170 @@ def test_llm_call_stops_the_run_when_ollama_ran_the_model_on_the_cpu():
         assert seen == [], seen
 
 
+def test_gpu_check_is_skipped_past_the_deadline():
+    from agent_loop import config, deadline, trace
+    now = [100.0]
+    seen = []
+
+    class Model:
+        def invoke(self, _msg):
+            return SimpleNamespace(content="ok", usage_metadata={"input_tokens": 1, "output_tokens": 1, "total_tokens": 2})
+
+    models = {"worker": "ollama:qwen2.5-coder:7b"}
+    with mock.patch.object(deadline, "_clock", lambda: now[0]):
+        with mock.patch.dict(trace.CONFIG["models"], models):
+            with mock.patch.dict(trace.CONFIG, {"ollama_gpu_only": True}):
+                with mock.patch.object(trace, "ollama_models_off_gpu",
+                                       lambda answered: seen.append(answered) or ["qwen2.5-coder:7b"]):
+                    with deadline.until(100):  # the deadline has arrived: the check is skipped
+                        assert trace.llm_call("worker", Model(), "p").content == "ok"
+                    assert seen == [], seen
+                    with deadline.until(130):  # time left: the check still runs
+                        try:
+                            trace.llm_call("worker", Model(), "p")
+                            raise AssertionError("a CPU-run model was not checked while time was left")
+                        except config.OffGpuError:
+                            pass
+
+
+def test_gpu_check_request_is_cut_to_the_time_left():
+    from agent_loop import config, deadline
+    import httpx, os
+    now = [100.0]
+    timeouts = []
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            timeouts.append(kwargs["timeout"])
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def get(self, *args, **kwargs):
+            class Response:
+                def raise_for_status(self):
+                    return self
+
+                def json(self):
+                    return {"models": [{"name": "m:latest", "size": 1, "size_vram": 1}]}
+            return Response()
+
+    with mock.patch.dict(os.environ, {"OLLAMA_HOST": "http://127.0.0.1:11434"}), \
+            mock.patch.object(httpx, "Client", FakeClient), \
+            mock.patch.object(deadline, "_clock", lambda: now[0]):
+        with deadline.until(102):  # two seconds left: the request is cut to that
+            assert config.ollama_models_off_gpu("m") == []
+        assert timeouts == [2], timeouts
+        assert config.ollama_models_off_gpu("m") == []  # no deadline: the full five seconds
+        assert timeouts == [2, 5], timeouts
+
+
+def test_gpu_check_cut_by_the_deadline_is_a_timeout_not_off_gpu():
+    from agent_loop import config, deadline
+    import httpx, os
+    now = [100.0]
+
+    class SlowClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def get(self, *args, **kwargs):
+            now[0] = 103.0
+            raise httpx.ReadTimeout("slow")
+
+    with mock.patch.dict(os.environ, {"OLLAMA_HOST": "http://127.0.0.1:11434"}), \
+            mock.patch.object(httpx, "Client", SlowClient), \
+            mock.patch.object(deadline, "_clock", lambda: now[0]):
+        with deadline.until(102):  # the check is cut past the deadline: a timeout, not OffGpuError
+            try:
+                config.ollama_models_off_gpu("m")
+                raise AssertionError("the cut GPU check did not raise")
+            except deadline.AttemptTimeout:
+                pass
+        now[0] = 100.0
+        with deadline.until(130):  # time was left when the check failed: OffGpuError as before
+            try:
+                config.ollama_models_off_gpu("m")
+                raise AssertionError("the failed GPU check did not raise")
+            except config.OffGpuError:
+                pass
+
+def test_gpu_check_timing_out_a_moment_before_the_deadline_is_a_timeout_not_off_gpu():
+    from agent_loop import config, deadline
+    import httpx, os
+    now = [98.0]
+    raised = []
+
+    class FailingClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def get(self, *args, **kwargs):
+            now[0] = 99.99  # the socket gave up a moment before the clock reached the deadline
+            raise raised[-1]
+
+    cases = (("a timeout on the cut request", 100, httpx.ReadTimeout("slow"), deadline.AttemptTimeout),
+             ("a refused connection on the cut request", 100, httpx.ConnectError("refused"), config.OffGpuError),
+             ("a timeout on the full five seconds", 130, httpx.ReadTimeout("slow"), config.OffGpuError))
+    with mock.patch.dict(os.environ, {"OLLAMA_HOST": "http://127.0.0.1:11434"}), \
+            mock.patch.object(httpx, "Client", FailingClient), \
+            mock.patch.object(deadline, "_clock", lambda: now[0]):
+        for name, at, error, want in cases:
+            now[0] = 98.0
+            raised.append(error)
+            with deadline.until(at):
+                try:
+                    config.ollama_models_off_gpu("m")
+                    raise AssertionError(f"{name}: the failed GPU check did not raise")
+                except (deadline.AttemptTimeout, config.OffGpuError) as exc:
+                    assert type(exc) is want, (name, type(exc).__name__, str(exc))
+
+
+def test_gpu_check_cut_by_the_deadline_keeps_the_calls_tokens():
+    from agent_loop import deadline, trace
+    now = [100.0]
+    events = []
+
+    class Model:
+        def invoke(self, _msg):
+            return SimpleNamespace(content="ok", usage_metadata={"input_tokens": 1, "output_tokens": 1, "total_tokens": 2})
+
+    def cut(answered):
+        raise deadline.AttemptTimeout("cut")
+
+    models = {"worker": "ollama:qwen2.5-coder:7b"}
+    with mock.patch.object(deadline, "_clock", lambda: now[0]):
+        with mock.patch.dict(trace.CONFIG["models"], models):
+            with mock.patch.dict(trace.CONFIG, {"ollama_gpu_only": True}):
+                with mock.patch.object(trace, "ollama_models_off_gpu", cut):
+                    with mock.patch.object(trace, "emit", lambda name, **kw: events.append(name)):
+                        with deadline.until(130):
+                            count = trace.start_count()
+                            try:
+                                trace.llm_call("worker", Model(), "p")
+                                raise AssertionError("the cut GPU check did not raise")
+                            except deadline.AttemptTimeout:
+                                pass
+    assert count["worker"]["total"] == 2, count
+    assert count["worker"]["calls"] == 1, count
+    assert "llm_error" in events, events
+
+
 def test_run_eval_stops_at_once_when_a_model_ran_on_the_cpu_and_keeps_the_report():
     import json, pathlib, tempfile
     from agent_loop import config, trace
@@ -1337,6 +1682,31 @@ def test_stop_tree_on_windows_bounds_the_wait_for_the_job_and_still_closes_it():
         assert jobs.log[-1] == ("close", 77) and ran == [], (name, jobs.log[-3:], ran)
         assert low <= now <= high, (name, now)
         assert (warnings == []) if warned is None else (len(warnings) == 1 and warned in warnings[0]), (name, warnings)
+
+
+def test_stop_tree_on_windows_warns_with_the_wait_it_really_had():
+    from agent_loop import server as server_mod
+    now, warnings = [0.0], []
+
+    class SlowJobs(_FakeJobs):
+        def terminate(self, job):
+            now[0] += 14.0  # terminating the job used 14 s of the 20 s stop budget
+            return super().terminate(job)
+
+    class Proc:
+        pid = 10
+        job = 77
+
+        def poll(self):
+            return 0
+
+        def wait(self, timeout=None):
+            pass
+
+    server_mod.stop_tree(Proc(), posix=False, jobs=SlowJobs(counts=(1,)), warn=warnings.append,
+                         sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0])
+    assert len(warnings) == 1 and "still running 6 s after the stop" in warnings[0], warnings
+    assert now[0] == server_mod.STOP_BUDGET, now[0]
 
 
 def test_stop_tree_on_windows_without_a_usable_job_stops_only_a_running_launcher_with_its_tree():
@@ -1615,6 +1985,7 @@ def test_escalation_server_stops_what_an_exited_launcher_left_before_it_starts_a
     finally:
         fake.close()
     assert len(procs) == 2 and stops == [procs[0]], (procs, stops)  # the old launcher's tree was stopped first
+    server.shutdown()
 
 
 def test_escalation_server_waits_until_nothing_listens_after_it_stopped_it():
@@ -1640,7 +2011,7 @@ def test_escalation_server_waits_until_nothing_listens_after_it_stopped_it():
 def test_escalation_server_relaunches_once_the_old_server_closed_its_port_though_it_no_longer_answers():
     from agent_loop import server as server_mod
     launched, stops, now = [], [], [0.0]
-    ports = iter([True, True, False, False])
+    ports = iter([True, True, False, False, False])
     server = server_mod.EscalationServer(launch=lambda argv, path: launched.append(argv) or _FakeProc(),
                                          stop=lambda proc: stops.append(proc),
                                          answers=lambda url: bool(launched), port_open=lambda url: next(ports),
@@ -1652,6 +2023,7 @@ def test_escalation_server_relaunches_once_the_old_server_closed_its_port_though
     assert stops == [old], stops
     assert launched == [["x"]], launched
     assert now[0] > 0, now  # waited out the old server's port before relaunching
+    server.shutdown()
 
 
 def test_escalation_server_does_not_launch_onto_a_port_something_else_listens_on():
@@ -1728,7 +2100,7 @@ def test_stop_tree_sends_sigkill_to_a_surviving_descendant_only_when_its_start_t
             kills = [(t, reaped) for sig, t, reaped in sent if sig == server_mod._SIGKILL]
             assert len(kills) == int(killed), (name, root_exits, sent)
             assert alive or not root_exits or now[0] < 1, (name, now)  # nothing left: no wait
-            assert all(t >= 30 and not reaped for t, reaped in kills), (name, root_exits, kills)  # after the grace
+            assert all(t >= 10 and not reaped for t, reaped in kills), (name, root_exits, kills)  # after the grace
             assert sent[0][0] == server_mod.signal.SIGTERM and proc.log == ["reap"], (name, sent, proc.log)
 
 
@@ -1755,6 +2127,369 @@ def test_stop_tree_waits_a_bounded_time_for_a_posix_descendant_after_sigkill():
                                  sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0])
         assert [p for p, _ in killed_at] == [11, 12], (name, killed_at)
         assert low <= reaped_at[-1] - killed_at[0][1] < high, (name, killed_at, reaped_at)  # reaped last
+
+
+def test_stop_constants_are_ten_seconds_and_the_budget_twenty():
+    from agent_loop import checks, server
+    assert server.EXIT_WAIT == 10.0
+    assert server.PS_TIMEOUT == 10.0
+    assert checks.DOCKER_STOP_TIMEOUT == 10
+    assert checks.CONTAINER_STOP_RESERVE == 2 * checks.DOCKER_STOP_TIMEOUT + 2 == 22
+    assert server.STOP_BUDGET == 20.0
+    assert server.SERVER_STOP_RESERVE == server.STOP_BUDGET + server.EXIT_WAIT + 2 == 32.0
+
+
+def test_posix_stop_tree_ends_within_the_stop_budget_when_nothing_exits():
+    from agent_loop import server
+    now, sent = [0.0], []
+    killed = server._SIGKILL
+
+    class Proc:
+        pid = 10
+        returncode = None
+
+        def poll(self):
+            return None
+
+    def kill(pid, sig):
+        sent.append((pid, sig))
+
+    with mock.patch.object(server, "_signal_group", lambda proc, sig: sent.append((proc.pid, sig))):
+        server.stop_tree(Proc(), posix=True, group_alive=lambda pgid: True,
+                         posix_descendants=lambda pid: {11: "t"}, pid_alive=lambda pid: True,
+                         start_time=lambda pid: "t", kill=kill,
+                         sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0],
+                         exit_code=lambda p, posix: None, warn=lambda m: None)
+    assert 20 <= now[0] < 21, now  # the budget, not the per-wait ends, cuts the stop short
+    assert (10, killed) in sent and (11, killed) in sent, sent  # the group and the descendant got their SIGKILL
+
+
+def test_posix_sigterm_grace_is_cut_to_the_stop_budget():
+    from agent_loop import server
+    now, sent = [0.0], []
+    listed = []
+
+    class Proc:
+        pid = 10
+        returncode = None
+
+        def poll(self):
+            return None
+
+    def list_once(pid):  # the listing eats 15 s of the budget before the grace even starts
+        if not listed:
+            listed.append(True)
+            now[0] += 15.0
+        return {11: "t"}
+
+    with mock.patch.object(server, "_signal_group", lambda proc, sig: sent.append((proc.pid, sig, now[0]))):
+        server.stop_tree(Proc(), posix=True, group_alive=lambda pgid: True,
+                         posix_descendants=list_once, pid_alive=lambda pid: True,
+                         start_time=lambda pid: "t",
+                         kill=lambda pid, sig: sent.append((pid, sig, now[0])),
+                         sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0],
+                         exit_code=lambda p, posix: None, warn=lambda m: None)
+    group_kills = [t for pid, sig, t in sent if pid == 10 and sig == server._SIGKILL]
+    assert group_kills and group_kills[0] <= 20 + 1e-9, sent  # the grace was cut to the budget, not run to its full 10 s
+    assert now[0] < 21, now
+
+
+def test_posix_kill_and_reap_is_cut_to_the_stop_budget():
+    from agent_loop import server
+    now, sent = [0.0], []
+
+    class Proc:
+        pid = 10
+        returncode = None
+
+        def poll(self):
+            return None
+
+    def list_once(pid):
+        now[0] += 15.0
+        return {11: "t"}
+
+    with mock.patch.object(server, "_signal_group", lambda proc, sig: sent.append((proc.pid, sig, now[0]))):
+        server.stop_tree(Proc(), posix=True, group_alive=lambda pgid: None,
+                         posix_descendants=list_once, pid_alive=lambda pid: True,
+                         start_time=lambda pid: "t",
+                         kill=lambda pid, sig: sent.append((pid, sig, now[0])),
+                         sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0],
+                         exit_code=lambda p, posix: None, warn=lambda m: None)
+    assert any(sig == server._SIGKILL for _, sig, _ in sent), sent  # the group got its SIGKILL
+    assert now[0] < 21, now  # the kill-and-reap wait was cut to the budget, not run to its full 10 s
+
+
+def test_stop_tree_cuts_ps_to_the_stop_budget_while_it_runs():
+    from agent_loop import server
+    now, seen = [0.0], []
+    with mock.patch.object(server, "STOP_BUDGET", 4.0), \
+            mock.patch.object(server, "_signal_group", lambda proc, sig: None):
+        server.stop_tree(SimpleNamespace(pid=10, returncode=None, poll=lambda: None), posix=True,
+                         group_alive=lambda pgid: True,
+                         posix_descendants=lambda pid: seen.append(server._ps_timeout()) or {11: "t"},
+                         pid_alive=lambda pid: True, start_time=lambda pid: "t",
+                         kill=lambda pid, sig: None,
+                         sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0],
+                         exit_code=lambda p, posix: None, warn=lambda m: None)
+    assert seen and seen[0] == 4.0, seen  # only holds if stop_tree cut _ps_until to the budget, on its own clock
+
+
+def test_windows_job_wait_is_cut_to_the_stop_budget():
+    from agent_loop import server
+    now, waits = [0.0], []
+
+    class Jobs:
+        def terminate(self, job):
+            now[0] += 15.0
+            return True
+
+        def active(self, job):
+            return 1
+
+        def close(self, job):
+            pass
+
+    class Proc:
+        pid = 10
+        job = 77
+        job_closed = False
+
+        def poll(self):
+            return None
+
+        def wait(self, timeout=None):
+            waits.append(timeout)
+            raise subprocess.TimeoutExpired("wait", timeout)
+
+    server.stop_tree(Proc(), posix=False, jobs=Jobs(), exit_code=lambda proc, win: None,
+                     sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0],
+                     warn=lambda m: None)
+    assert waits and waits[0] <= 5, waits  # the cut to the budget, not the full EXIT_WAIT
+    assert now[0] < 21, now
+
+
+def test_windows_taskkill_is_cut_to_the_stop_budget():
+    from agent_loop import server
+    now, kills = [0.0], []
+
+    class Jobs:
+        def terminate(self, job):
+            return False
+
+        def active(self, job):
+            return 1
+
+        def close(self, job):
+            pass
+
+    class Proc:
+        pid = 10
+        job = 77
+        job_closed = False
+
+        def poll(self):
+            return None
+
+        def wait(self, timeout=None):
+            raise subprocess.TimeoutExpired("wait", timeout)
+
+    def run(argv, **kwargs):
+        kills.append(kwargs["timeout"])
+
+    with mock.patch.object(server.subprocess, "run", run):
+        server.stop_tree(Proc(), posix=False, jobs=Jobs(),
+                         exit_code=lambda proc, win: now.__setitem__(0, now[0] + 15.0),
+                         sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0],
+                         warn=lambda m: None)
+    assert kills and kills[0] <= 5, kills  # the cut to the budget, not the full EXIT_WAIT
+
+
+def test_windows_launcher_wait_is_cut_to_the_stop_budget():
+    from agent_loop import server
+    now, kills, waits = [0.0], [], []
+
+    class Jobs:
+        def terminate(self, job):
+            return False
+
+        def active(self, job):
+            return 1
+
+        def close(self, job):
+            pass
+
+    class Proc:
+        pid = 10
+        job = 77
+        job_closed = False
+
+        def poll(self):
+            return None
+
+        def wait(self, timeout=None):
+            waits.append(timeout)
+            raise subprocess.TimeoutExpired("wait", timeout)
+
+    def run(argv, **kwargs):
+        kills.append(kwargs["timeout"])
+
+    with mock.patch.object(server.subprocess, "run", run):
+        server.stop_tree(Proc(), posix=False, jobs=Jobs(),
+                         exit_code=lambda proc, win: now.__setitem__(0, now[0] + 15.0),
+                         sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0],
+                         warn=lambda m: None)
+    assert kills and kills[0] <= 5, kills  # the cut to the budget, not the full EXIT_WAIT
+    assert waits and waits[0] <= 5, waits  # the cut to the budget, not the full EXIT_WAIT
+
+
+def test_windows_stop_tree_ends_within_the_stop_budget_when_the_job_never_empties():
+    from agent_loop import server
+    now = [0.0]
+
+    class Proc:
+        pid = 10
+        job = 77
+
+        def poll(self):
+            return None
+
+        def wait(self, timeout=None):
+            raise subprocess.TimeoutExpired("wait", timeout)
+
+    server.stop_tree(Proc(), posix=False, jobs=_FakeJobs(counts=(1,)),
+                     sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0],
+                     warn=lambda m: None)
+    assert now[0] < 21, now
+
+
+def test_every_wait_of_a_stop_ends_by_the_stop_budget():
+    from agent_loop import server
+    term = server.signal.SIGTERM
+
+    def posix_stop(name, advance, exit_code, group_alive):
+        now = [0.0]
+
+        def signal_group(proc, sig):
+            now[0] += advance.get(sig, 0.0)  # the send takes time, so the budget, not a wait's own end, cuts the wait
+
+        with mock.patch.object(server, "_signal_group", signal_group):
+            server.stop_tree(SimpleNamespace(pid=10, returncode=None, poll=lambda: None), posix=True,
+                             group_alive=group_alive, posix_descendants=lambda pid: {}, pid_alive=lambda pid: False,
+                             start_time=lambda pid: "t", kill=lambda pid, sig: None,
+                             sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0],
+                             exit_code=exit_code, warn=lambda m: None)
+        assert 20 - 1e-9 <= now[0] <= 20 + 1e-9, (name, now)
+
+    posix_stop("the second grace wait", {term: 0.03}, lambda p, posix: None, lambda pgid: True)
+    posix_stop("the group wait after an exited launcher", {term: 10.1}, lambda p, posix: 0, lambda pgid: True)
+    posix_stop("the kill-and-reap wait", {term: 2.03}, lambda p, posix: None, lambda pgid: None)
+    came_back = iter([False] + [True] * 1000)  # gone at the group wait, there again for the last SIGKILL
+    posix_stop("the last wait", {term: 10.1}, lambda p, posix: 0, lambda pgid: next(came_back))
+
+    now = [0.0]
+
+    class Jobs:
+        def terminate(self, job):
+            now[0] += 15.1
+            return True
+
+        def active(self, job):
+            return 1
+
+        def close(self, job):
+            pass
+
+    class Proc:
+        pid, job, job_closed = 10, 77, False
+
+        def poll(self):
+            return None
+
+        def wait(self, timeout=None):
+            raise subprocess.TimeoutExpired("wait", timeout)
+
+    server.stop_tree(Proc(), posix=False, jobs=Jobs(), exit_code=lambda p, posix: None,
+                     sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0], warn=lambda m: None)
+    assert 20 - 1e-9 <= now[0] <= 20 + 1e-9, ("the Windows job wait", now)
+
+
+def test_the_wait_until_nothing_listens_ends_within_its_wait_and_one_port_check():
+    from agent_loop import server as server_mod
+    now, warned = [0.0], []
+    steps = iter([1.15] + [1.0] * 100)  # each port check takes its full time; one ends 0.1 s before the wait's end
+    server = server_mod.EscalationServer(
+        launch=lambda argv, log: _FakeProc(), stop=lambda proc: None, answers=lambda url: False,
+        port_open=lambda url: (now.__setitem__(0, now[0] + next(steps)), True)[1],
+        sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0], register=lambda f: None)
+    server._base_url = "http://127.0.0.1:1/v1"
+    with mock.patch.object(server_mod, "_warn", warned.append):
+        server._wait_until_silent()
+    assert now[0] <= server_mod.EXIT_WAIT + 1 + 1e-9, now
+    assert len(warned) == 1 and "still listens" in warned[0], warned
+
+
+def test_ps_is_not_run_once_the_stop_budget_is_spent():
+    from agent_loop import server
+    with mock.patch.object(server, "_ps_until", -1.0), mock.patch.object(server, "_ps_clock", lambda: 0.0), \
+            mock.patch.object(server, "Path", lambda *p: pathlib.Path("/no-such/proc/self/stat")), \
+            mock.patch.object(server.subprocess, "run") as run:
+        assert server._posix_group_table() is None
+        assert server._posix_descendants(1) is None
+        assert server._posix_start_time(1) is None
+        run.assert_not_called()
+
+
+def test_ps_timeout_is_cut_to_the_stop_budget():
+    from agent_loop import server
+    seen = []
+
+    def run(argv, **kwargs):
+        seen.append(kwargs["timeout"])
+        return subprocess.CompletedProcess(argv, 1, stdout="", stderr="")
+
+    no_proc = mock.patch.object(server, "Path", lambda *p: pathlib.Path("/no-such/proc/self/stat"))
+    with no_proc, mock.patch.object(server.subprocess, "run", run), \
+            mock.patch.object(server, "_ps_until", 4.0), mock.patch.object(server, "_ps_clock", lambda: 0.0):
+        server._posix_start_time(1)
+    assert seen[-1] == 4.0, seen
+    with no_proc, mock.patch.object(server.subprocess, "run", run), mock.patch.object(server, "_ps_until", None):
+        server._posix_start_time(1)
+    assert seen[-1] == 10, seen
+
+
+def test_stop_tree_puts_back_the_ps_budget_also_when_it_raises():
+    from agent_loop import server
+
+    class Proc:
+        pid = 10
+        returncode = None
+
+        def poll(self):
+            return None
+
+    before = 4321.5
+    now = [0.0]
+    with mock.patch.object(server, "_ps_until", before), \
+            mock.patch.object(server, "_signal_group", lambda proc, sig: None):
+        server.stop_tree(Proc(), posix=True, group_alive=lambda pgid: True,
+                         posix_descendants=lambda pid: [], pid_alive=lambda pid: False,
+                         kill=lambda *a: None, sleep=lambda s: now.__setitem__(0, now[0] + s),
+                         clock=lambda: now[0], exit_code=lambda p, posix: None, warn=lambda m: None)
+        assert server._ps_until == before
+        assert server._ps_clock is time.monotonic, server._ps_clock
+        try:
+            server.stop_tree(Proc(), posix=True, group_alive=lambda pgid: True,
+                             posix_descendants=lambda pid: (_ for _ in ()).throw(RuntimeError("boom")),
+                             pid_alive=lambda pid: False, kill=lambda *a: None,
+                             sleep=lambda s: now.__setitem__(0, now[0] + s),
+                             clock=lambda: now[0], exit_code=lambda p, posix: None, warn=lambda m: None)
+        except RuntimeError:
+            pass
+        else:
+            assert False, "the error was swallowed"
+        assert server._ps_until == before
+        assert server._ps_clock is time.monotonic, server._ps_clock
 
 
 def test_the_posix_start_time_is_read_from_proc_or_ps_and_is_none_when_unreadable():
@@ -1966,14 +2701,14 @@ class _KillableLauncher:
 # is the seconds the exit shows after a signal that ends it.
 _UNREADABLE_TABLE_ROWS = {
     "table readable before the wait, unreadable in it": (True, "KILL", 0.25, [("TERM", 0.0), ("KILL", 0.25)], 0.25),
-    "table unreadable, launcher still running": (False, "KILL", 0.0, [("TERM", 0.0), ("KILL", 30.0)], 30.0),
+    "table unreadable, launcher still running": (False, "KILL", 0.0, [("TERM", 0.0), ("KILL", 10.0)], 10.0),
     "table unreadable, launcher exits on SIGTERM": (False, "TERM", 0.0, [("TERM", 0.0), ("KILL", 0.0)], 0.0),
-    "table unreadable, the exit shows 0.2 s after SIGKILL": (False, "KILL", 0.0, [("TERM", 0.0), ("KILL", 30.0)], 30.2,
+    "table unreadable, the exit shows 0.2 s after SIGKILL": (False, "KILL", 0.0, [("TERM", 0.0), ("KILL", 10.0)], 10.2,
                                                              0.2),
     "table lost after SIGKILL went out: a second one, then the launcher is reaped": (
-        False, "KILL", 30.05, [("TERM", 0.0), ("KILL", 30.0), ("KILL", 35.0)], 35.0, 4.98),  # seen at the next look, at 35 s
+        False, "KILL", 10.05, [("TERM", 0.0), ("KILL", 10.0), ("KILL", 15.0)], 15.0, 4.98),  # seen at the next look, at 15 s
     "table lost and the launcher still there 10 s after SIGKILL: the second one does not wait for its exit": (
-        False, "KILL", 30.05, [("TERM", 0.0), ("KILL", 30.0), ("KILL", 40.05)], 45.0, 14.98),  # 10 s in 0.05 s steps, one over
+        False, "KILL", 10.05, [("TERM", 0.0), ("KILL", 10.0), ("KILL", 20.0)], 20.0, 9.98),  # at the 20 s budget end: no wait left
 }
 
 
@@ -2007,9 +2742,9 @@ def test_an_unreadable_process_table_ends_the_stop_soon_after_the_launcher_is_re
 
 
 # name: (second the process table is lost, whether the launcher's exit is seen, second someone else reaps it, seconds
-# the stop ends or None); the call sites: the loop's kill-and-reap, and the one after the 30 s grace
+# the stop ends or None); the call sites: the loop's kill-and-reap, and the one after the 10 s grace
 _REAPED_BY_SOMEONE_ELSE_ROWS = {
-    "table readable": (1e9, True, 0.1, 30.1),
+    "table readable": (1e9, True, 0.1, 10.1),
     "table lost before it, exit seen (the loop's call site)": (0.0, True, 0.1, None),
     "table lost before it, exit never seen (the call site after the grace)": (0.0, False, 5.0, None),
     "table lost after it, exit never seen": (5.0, False, 0.1, None),
@@ -2033,7 +2768,7 @@ def test_a_launcher_reaped_by_someone_else_during_the_stop_is_warned_about_once_
                                  warn=warnings.append, sleep=sleep, clock=lambda: now[0])
         assert warnings == [server_mod._ALREADY_REAPED], (name, warnings)
         assert sent == [server_mod.signal.SIGTERM], (name, sent)  # no SIGKILL to a group ID that may be a stranger's
-        if ends_at is not None:  # the 30 s wait only: the 10 s wait for the group is skipped
+        if ends_at is not None:  # the 10 s grace only: the wait for the group is skipped
             assert round(now[0], 2) == ends_at, (name, now)
 
 
@@ -2105,8 +2840,8 @@ _OUTSIDE_REAP_ROWS = {
     "zombie at 0, reaped elsewhere at 1, table lost at 5": dict(dies=0, reap=1, table_lost=5),
     "zombie at 1, reaped elsewhere at 3, table readable, a member stays": dict(dies=1, reap=3),
     "zombie at 1, reaped elsewhere at 3, the member ends by itself at 5": dict(dies=1, reap=3, member_until=5),
-    "the launcher ignores SIGTERM and is reaped elsewhere during the group check at 30 s":
-        dict(reap_in_group_check_at=30.0),
+    "the launcher ignores SIGTERM and is reaped elsewhere during the group check at 10 s":
+        dict(reap_in_group_check_at=10.0),
 }
 
 
@@ -2143,12 +2878,12 @@ def test_a_listed_descendant_whose_pid_is_reused_during_the_stop_gets_no_signal_
 
         def start_time(pid):
             read = "t1" if pid in reused else "t0"
-            if name == "while the second one is checked for SIGKILL" and pid == 21 and now[0] >= 30:
+            if name == "while the second one is checked for SIGKILL" and pid == 21 and now[0] >= 10:
                 reused.add(20)
             return read
 
         def group_alive(pgid):
-            if now[0] >= 30:
+            if now[0] >= 10:
                 late_checks.append(now[0])
                 if name == "in the group check before the last SIGKILL" and len(late_checks) == 2:
                     reused.add(20)
@@ -2255,7 +2990,7 @@ def test_escalation_server_waits_until_silent_after_stopping_an_exited_launcher_
     from agent_loop import server as server_mod
     events = []
     answers = iter([False, True])  # down; then up after the launch (the wait after the stop asks only the port)
-    ports = iter([True, False, False])
+    ports = iter([True, False, False, False])
     server = server_mod.EscalationServer(
         launch=lambda argv, log: events.append("launch") or _FakeProc(), stop=lambda p: events.append("stop"),
         answers=lambda url: events.append("answers") or next(answers),
@@ -2265,6 +3000,7 @@ def test_escalation_server_waits_until_silent_after_stopping_an_exited_launcher_
     server.ensure_up(_SPEC.format(url="http://127.0.0.1:1/v1"), {"start": ["x"], "ready_timeout": 5})
     assert events.index("stop") < events.index("port") < events.index("launch"), events
     assert events[events.index("stop") + 1:events.index("launch")] == ["port", "port", "port"], events
+    server.shutdown()
 
 
 def test_exit_code_reads_the_launcher_status_without_reaping_it():
@@ -3351,14 +4087,261 @@ def test_deadline_until_sets_cuts_and_restores():
             assert deadline.cap(15) == 15
             assert deadline.cap(60) == 30
             assert deadline.expired() is False
-            with deadline.until(110):
-                assert deadline.remaining() == 10
-            assert deadline.remaining() == 30
             now[0] = 130
             assert deadline.expired() is True
             expect_timeout(deadline.check)
             expect_timeout(lambda: deadline.cap(15))
         assert deadline.remaining() is None
+
+
+def test_deadline_hold_lowers_remaining_by_its_size():
+    from agent_loop import deadline
+
+    now = [100.0]
+    with mock.patch.object(deadline, "_clock", lambda: now[0]):
+        with deadline.until(130):
+            assert deadline.remaining() == 30
+            deadline.hold(10)
+            assert deadline.remaining() == 20
+
+
+def test_deadline_two_holds_add_up():
+    from agent_loop import deadline
+
+    now = [100.0]
+    with mock.patch.object(deadline, "_clock", lambda: now[0]):
+        with deadline.until(130):
+            deadline.hold(10)
+            deadline.hold(5)
+            assert deadline.remaining() == 15
+
+
+def test_deadline_release_brings_remaining_back_and_releasing_twice_changes_nothing():
+    from agent_loop import deadline
+
+    now = [100.0]
+    with mock.patch.object(deadline, "_clock", lambda: now[0]):
+        with deadline.until(130):
+            handle = deadline.hold(10)
+            assert deadline.remaining() == 20
+            deadline.release(handle)
+            assert deadline.remaining() == 30
+            deadline.release(handle)
+            assert deadline.remaining() == 30
+
+
+def test_deadline_check_and_cap_raise_once_the_reserved_deadline_passed_even_though_the_real_one_has_not():
+    from agent_loop import deadline
+
+    now = [100.0]
+
+    def expect_timeout(call):
+        try:
+            call()
+        except deadline.AttemptTimeout:
+            return
+        assert False, "deadline did not raise AttemptTimeout"
+
+    with mock.patch.object(deadline, "_clock", lambda: now[0]):
+        with deadline.until(130):
+            deadline.hold(20)  # the reserved deadline is now 110, the real one 130
+            now[0] = 115
+            assert deadline.expired() is True
+            expect_timeout(deadline.check)
+            expect_timeout(lambda: deadline.cap(5))
+
+
+def test_deadline_hold_with_no_deadline_set_changes_nothing():
+    from agent_loop import deadline
+
+    now = [100.0]
+    with mock.patch.object(deadline, "_clock", lambda: now[0]):
+        handle = deadline.hold(10)
+        assert deadline.remaining() is None
+        assert deadline.expired() is False
+        deadline.check()
+        assert deadline.cap(15) == 15
+        deadline.release(handle)
+        assert deadline.remaining() is None
+
+
+def test_deadline_sets_aside_holds_made_before_a_block_and_drops_the_ones_made_inside():
+    from agent_loop import deadline
+
+    now = [100.0]
+    with mock.patch.object(deadline, "_clock", lambda: now[0]):
+        before = deadline.hold(10)  # outside any block it changes nothing
+        try:
+            assert deadline.remaining() is None and deadline.holding(before)
+            with deadline.until(130):
+                assert deadline.remaining() == 30 and not deadline.holding(before), deadline.remaining()
+                inside = deadline.hold(5)
+                assert deadline.remaining() == 25 and deadline.holding(inside), deadline.remaining()
+            assert deadline.holding(before) and not deadline.holding(inside)
+            with deadline.until(130):  # the hold made inside the last block is gone
+                assert deadline.remaining() == 30, deadline.remaining()
+        finally:
+            deadline.release(before)
+        assert not deadline.holding(before)
+
+
+def test_deadline_keeps_a_hold_released_inside_a_block_released():
+    from agent_loop import deadline
+
+    now = [100.0]
+    with mock.patch.object(deadline, "_clock", lambda: now[0]):
+        before = deadline.hold(10)
+        try:
+            with deadline.until(130):
+                deadline.release(before)
+                assert deadline.remaining() == 30 and not deadline.expired(), deadline.remaining()
+            assert not deadline.holding(before), "a hold released inside the block came back after it"
+        finally:
+            deadline.release(before)
+
+
+def test_deadline_quick_is_cut_to_the_reserved_deadline():
+    from agent_loop import deadline
+
+    now = [100.0]
+    with mock.patch.object(deadline, "_clock", lambda: now[0]), deadline.until(130):
+        deadline.hold(27)
+        assert deadline.quick(5) == 3
+        now[0] = 115  # past the reserved deadline 103
+        assert deadline.quick(5) == 5
+
+
+def test_deadline_cut_raises_once_the_reserved_deadline_passed_even_after_the_release():
+    from agent_loop import deadline
+
+    now = [100.0]
+    with mock.patch.object(deadline, "_clock", lambda: now[0]), deadline.until(130):
+        handle = deadline.hold(30)
+        try:
+            deadline._cut(lambda t: t, 5)
+        except deadline.AttemptTimeout:
+            pass
+        else:
+            assert False, "deadline._cut did not raise AttemptTimeout"
+        deadline.release(handle)
+        try:
+            deadline._cut(lambda t: t, 5)
+        except deadline.AttemptTimeout:
+            pass
+        else:
+            assert False, "time came back after a hold released past its deadline"
+
+
+def test_deadline_hold_released_past_its_deadline_leaves_the_attempt_expired():
+    from agent_loop import deadline
+
+    now = [100.0]
+    with mock.patch.object(deadline, "_clock", lambda: now[0]):
+        with deadline.until(130):
+            handle = deadline.hold(20)  # the deadline acts as 110
+            now[0] = 105.0
+            deadline.release(handle)  # released before 110: the time comes back
+            assert deadline.remaining() == 25 and not deadline.expired(), deadline.remaining()
+            handle = deadline.hold(20)  # acts as 110 again
+            now[0] = 110.0
+            deadline.release(handle)  # released at 110: the reserve was for the cleanup only
+            assert deadline.expired() and deadline.remaining() == 0, deadline.remaining()
+            for call in (deadline.check, lambda: deadline.cap(5), lambda: deadline._cut(lambda t: t, 5)):
+                try:
+                    call()
+                except deadline.AttemptTimeout:
+                    pass
+                else:
+                    assert False, "a spent attempt let more work start"
+            assert deadline.quick(3) == 3  # the cleanup still gets its short checks
+            deadline.release(handle)  # releasing again changes nothing
+            assert deadline.expired()
+        with deadline.until(130):
+            assert not deadline.expired() and deadline.remaining() == 20, "the next attempt inherited the spent state"
+
+
+def test_deadline_judges_a_hold_when_its_cleanup_begins():
+    from agent_loop import deadline
+
+    now = [100.0]
+    with mock.patch.object(deadline, "_clock", lambda: now[0]):
+        for name, cleanup_at, spent in (("work ended in time, its cleanup crossed the moved deadline", 109.0, False),
+                                        ("work ran into the moved deadline", 110.0, True),
+                                        ("no cleanup marked: judged at the release", None, True)):
+            with deadline.until(130):
+                now[0] = 100.0
+                handle = deadline.hold(20)  # the deadline acts as 110
+                if cleanup_at is not None:
+                    now[0] = cleanup_at
+                    deadline.cleanup(handle)
+                now[0] = 112.0
+                deadline.release(handle)
+                assert deadline.expired() is spent, name
+                assert deadline.remaining() == (0 if spent else 18), (name, deadline.remaining())
+        with deadline.until(130):  # only the first mark counts; a released or never held handle is left alone
+            now[0] = 100.0
+            handle = deadline.hold(20)
+            now[0] = 105.0
+            deadline.cleanup(handle)
+            now[0] = 111.0
+            deadline.cleanup(handle)
+            deadline.release(handle)
+            deadline.cleanup(handle)
+            deadline.cleanup(deadline._Hold(5))
+            assert not deadline.expired() and deadline.remaining() == 19, deadline.remaining()
+
+
+def test_deadline_blocks_do_not_nest():
+    from agent_loop import deadline
+
+    now = [100.0]
+    with mock.patch.object(deadline, "_clock", lambda: now[0]):
+        with deadline.until(130):
+            handle = deadline.hold(20)
+            for at in (500, None):
+                entered = False
+                try:
+                    with deadline.until(at):
+                        entered = True
+                except RuntimeError:
+                    pass
+                assert not entered, f"until({at}) ran inside another block"
+                assert deadline.remaining() == 10 and deadline.holding(handle), (at, deadline.remaining())
+        assert deadline.remaining() is None and not deadline.holding(handle)
+        with deadline.until(130):  # the next block starts as usual
+            assert deadline.remaining() == 30, deadline.remaining()
+
+
+def test_deadline_reserve_releases_its_hold_when_the_block_raises():
+    from agent_loop import deadline
+
+    now = [100.0]
+    with mock.patch.object(deadline, "_clock", lambda: now[0]):
+        with deadline.until(130):
+            try:
+                with deadline.reserve(10):
+                    assert deadline.remaining() == 20
+                    raise ValueError("boom")
+            except ValueError:
+                pass
+            assert deadline.remaining() == 30
+
+def test_deadline_hold_refuses_a_negative_or_nan_size():
+    from agent_loop import deadline
+
+    now = [100.0]
+    with mock.patch.object(deadline, "_clock", lambda: now[0]):
+        with deadline.until(130):
+            for bad in (-1, -0.5, float("nan")):
+                try:
+                    deadline.hold(bad)
+                except ValueError as exc:
+                    assert "0 or more seconds" in str(exc), str(exc)
+                else:
+                    raise AssertionError(f"hold({bad!r}) was taken")
+                assert deadline.remaining() == 30, (bad, deadline.remaining())
+            deadline.release(deadline.hold(0))
+            assert deadline.remaining() == 30
 
 
 def test_deadline_never_hands_on_a_negative_timeout_when_the_clock_crosses_the_deadline_between_reads():
@@ -3603,54 +4586,73 @@ def test_sandbox_waits_are_cut_to_the_time_left():
     now = [100.0]
     for index, (name, at) in enumerate([("no deadline", None), ("5 s left", 105)]):
         with mock.patch.object(deadline, "_clock", lambda: now[0]):
-            with deadline.until(at):
-                want_execute = checks.TEST_TIMEOUT if at is None else min(checks.TEST_TIMEOUT, 5)
-                seen = []
+            seen = []
 
-                def fake_run(cmd, **kw):
-                    seen.append(kw["timeout"])
-                    return SimpleNamespace(returncode=0, stdout="ALL TESTS PASSED", stderr="")
+            def fake_run(cmd, **kw):
+                seen.append(kw["timeout"])
+                return SimpleNamespace(returncode=0, stdout="ALL TESTS PASSED", stderr="")
 
-                with _docker_mode():
-                    with mock.patch.object(checks.subprocess, "run", fake_run):
+            # each step is its own attempt: a refused run leaves its attempt expired
+            with _docker_mode(), deadline.until(at):
+                with mock.patch.object(checks.subprocess, "run", fake_run):
+                    if at is None:
                         checks._execute("print(1)")
-                assert seen == [want_execute], f"{name}: execute timeouts {seen}"
+                    else:
+                        try:
+                            checks._execute("print(1)")
+                        except deadline.AttemptTimeout:
+                            pass
+                        else:
+                            assert False, f"{name}: execute did not raise AttemptTimeout"
+            assert seen == ([checks.TEST_TIMEOUT] if at is None else []), f"{name}: execute timeouts {seen}"
 
-                seen = []
-                with mock.patch.object(checks, "SANDBOX", "local"):
-                    with mock.patch.object(checks.subprocess, "run", fake_run):
-                        checks._execute("print(1)")
-                assert seen == [want_execute], f"{name}: local mode execute timeouts {seen}"
+            seen = []
+            with deadline.until(at), mock.patch.object(checks, "SANDBOX", "local"):
+                with mock.patch.object(checks.subprocess, "run", fake_run):
+                    checks._execute("print(1)")
+            assert seen == [checks.TEST_TIMEOUT if at is None else 5], f"{name}: local mode execute timeouts {seen}"
 
-                def boom(code, *args, **kw):
-                    raise subprocess.TimeoutExpired("docker", 5)
+            def boom(code, *args, **kw):
+                raise subprocess.TimeoutExpired("docker", 5)
 
-                with _docker_mode():
-                    with mock.patch.object(checks, "_execute", boom):
-                        assert checks.run_tests("x = 1", ["assert x == 1"]) == (False, "timeout after 5s"), name
+            with deadline.until(at), _docker_mode():
+                with mock.patch.object(checks, "_execute", boom):
+                    assert checks.run_tests("x = 1", ["assert x == 1"]) == (False, "timeout after 5s"), name
 
-                ws = _SCRATCH / "deadline-sandbox" / str(index)
-                ws.mkdir(parents=True, exist_ok=True)
-                seen = []
+            ws = _SCRATCH / "deadline-sandbox" / str(index)
+            ws.mkdir(parents=True, exist_ok=True)
+            seen = []
 
-                def fake_image_run(cmd, **kw):
-                    seen.append((cmd[:2], kw.get("timeout")))
-                    if list(cmd[:2]) == ["docker", "image"]:
-                        return SimpleNamespace(returncode=1, stdout="", stderr="no such image")
-                    if list(cmd[:2]) == ["docker", "run"]:
-                        return SimpleNamespace(returncode=0, stdout="3 passed", stderr="")
-                    return SimpleNamespace(returncode=0, stdout="built", stderr="")
+            def fake_image_run(cmd, **kw):
+                seen.append((cmd[:2], kw.get("timeout")))
+                if list(cmd[:2]) == ["docker", "image"]:
+                    return SimpleNamespace(returncode=1, stdout="", stderr="no such image")
+                if list(cmd[:2]) == ["docker", "run"]:
+                    return SimpleNamespace(returncode=0, stdout="3 passed", stderr="")
+                return SimpleNamespace(returncode=0, stdout="built", stderr="")
 
-                with _docker_mode():
-                    with mock.patch.object(sandbox.subprocess, "run", fake_image_run):
+            with deadline.until(at), _docker_mode():
+                with mock.patch.object(sandbox.subprocess, "run", fake_image_run):
+                    if at is None:
                         sandbox.run_project_tests(ws, "pytest", [])
+                    else:
+                        try:
+                            sandbox.run_project_tests(ws, "pytest", [])
+                        except deadline.AttemptTimeout:
+                            pass
+                        else:
+                            assert False, f"{name}: project tests did not raise AttemptTimeout"
 
-                want_build = sandbox.BUILD_TIMEOUT if at is None else 5
-                want_run = checks.CONFIG["project_test_timeout"] if at is None else 5
-                builds = [timeout for cmd, timeout in seen if list(cmd) == ["docker", "build"]]
-                runs = [timeout for cmd, timeout in seen if list(cmd) == ["docker", "run"]]
+            builds = [timeout for cmd, timeout in seen if list(cmd) == ["docker", "build"]]
+            runs = [timeout for cmd, timeout in seen if list(cmd) == ["docker", "run"]]
+            if at is None:
+                want_build = sandbox.BUILD_TIMEOUT
+                want_run = checks.CONFIG["project_test_timeout"]
                 assert builds and all(t == want_build for t in builds), f"{name}: builds {seen}"
                 assert runs and all(t == want_run for t in runs), f"{name}: runs {seen}"
+            else:
+                assert builds == [5], f"{name}: builds {seen}"
+                assert runs == [], f"{name}: runs {seen}"
 
 
 def test_escalation_server_start_wait_is_cut_to_the_time_left():
@@ -3670,13 +4672,13 @@ def test_escalation_server_start_wait_is_cut_to_the_time_left():
     )
     spec = {"start": ["x"], "ready_timeout": 30}
     with mock.patch.object(deadline, "_clock", lambda: now[0]):
-        with deadline.until(103):
+        with deadline.until(135):
             try:
                 server.ensure_up("openai:m@http://127.0.0.1:1/v1", spec)
-            except server_mod.InfrastructureError as exc:
+            except deadline.AttemptTimeout as exc:
                 assert "within 3 s" in str(exc), str(exc)
             else:
-                assert False, "no InfrastructureError"
+                assert False, "no AttemptTimeout"
             assert srv_now[0] < 4, srv_now[0]
             srv_now[0] = 0.0
         try:
@@ -4102,6 +5104,20 @@ def test_paired_says_when_the_run_limit_cut_the_last_attempt():
     older = {k: v for k, v in cut.items() if k != "stopped"}  # an old report has no such key: no claim either way
     assert "run limit" not in paired.format_paired(a, older)
 
+def test_paired_says_when_the_attempt_limits_differ():
+    a = _fixed_report("paired-a")  # no attempt_limit key: counts as no limit
+    b = _fixed_report("paired-a")
+    b["attempt_limit"] = 300
+    notes = paired.format_paired(a, b)
+    assert "Note: the reports have different attempt limits (A: none, B: 300 s), so their pass rates are not comparable." in notes, notes
+    a["attempt_limit"] = 300
+    assert "different attempt limits" not in paired.format_paired(a, b)
+    a["attempt_limit"] = None
+    del b["attempt_limit"]
+    assert "different attempt limits" not in paired.format_paired(a, b)
+    a["attempt_limit"], b["attempt_limit"] = 120.0, 300.0  # floats, as --attempt-limit records them
+    assert "(A: 120 s, B: 300 s)" in paired.format_paired(a, b)
+
 
 def test_paired_interval_known_cases():
     assert paired.interval([0] * 8) == (0.0, 0.0, 0.0)
@@ -4247,6 +5263,81 @@ def test_run_attempt_counts_any_error_past_its_deadline_as_a_timeout():
             assert "error" not in r, name
         else:
             assert "RuntimeError" in r["error"], name
+
+
+def test_run_attempt_counts_a_ready_wait_cut_by_the_limit_as_a_timeout():
+    import pathlib, tempfile
+
+    from agent_loop import deadline
+
+    for name, ready_timeout, want in (("the limit cut the wait", 600, "timeout"),
+                                      ("the wait ran its full time", 30, "error")):
+        now = [100.0]
+        stopped = []
+        server = _escalation_server_for_deadline([], stopped, now)  # the server and the deadline share one clock
+        spec = SimpleNamespace(task="x", tests=[], kind="code", query=None, max_papers=None,
+                               project=None, test_command=None, requirements=[], protected=[])
+        out_dir = pathlib.Path(tempfile.mkdtemp(dir=_SCRATCH))
+
+        def fake_run(*args, **kwargs):
+            server.ensure_up("openai:m@http://127.0.0.1:1/v1", {"start": ["x"], "ready_timeout": ready_timeout})
+
+        with mock.patch.object(deadline, "_clock", lambda: now[0]), \
+                mock.patch.object(evals, "run", fake_run):
+            r = evals.run_attempt("t", spec, 1, "stamp", out_dir, None, deadline_at=400)
+
+        assert r["result"] == want, (name, r)
+        assert len(stopped) == 1 and server.proc is None, (name, stopped, server.proc)
+        if want == "timeout":
+            assert "error" not in r, (name, r)
+        else:
+            assert "did not answer within 30 s" in r["error"], (name, r)
+
+
+def test_escalation_that_ends_in_time_keeps_its_time_even_when_the_server_stop_crosses_the_reserve():
+    from agent_loop import deadline, server as server_mod
+
+    for name, answered_at, spent in (("answered just before the moved deadline", 167.9, False),
+                                     ("answered at the moved deadline", 168.0, True)):
+        now = [100.0]
+        launched, stopped = [], []
+        server = _escalation_server_for_deadline(launched, stopped, now)  # the server and the deadline share one clock
+        server._answers = lambda url: bool(launched)
+        server._stop = lambda proc: (stopped.append(proc), now.__setitem__(0, now[0] + 1.1))
+        with mock.patch.object(deadline, "_clock", lambda: now[0]), deadline.until(200):
+            server.ensure_up("openai:m@http://127.0.0.1:1/v1", {"start": ["x"], "ready_timeout": 30})
+            assert launched and deadline.remaining() == 100 - server_mod.SERVER_STOP_RESERVE, (name, deadline.remaining())
+            now[0] = answered_at  # the escalation call ends here; the moved deadline is 200 - 32 = 168
+            server.shutdown()
+            assert len(stopped) == 1 and server.proc is None, (name, stopped, server.proc)
+            assert deadline.expired() is spent, name
+            if not spent:
+                assert abs(deadline.remaining() - (200 - answered_at - 1.1)) < 1e-9, (name, deadline.remaining())
+
+
+def test_run_attempt_reports_the_escalation_servers_start_seconds():
+    import pathlib, tempfile
+
+    spec = SimpleNamespace(task="x", tests=[], kind="code", query=None, max_papers=None,
+                           project=None, test_command=None, requirements=[], protected=[])
+    out_dir = pathlib.Path(tempfile.mkdtemp(dir=_SCRATCH))
+
+    def fake_run_sets(*args, **kwargs):
+        evals.server.SERVER.start_seconds = 21.5
+        return {}
+
+    def fake_run_leaves(*args, **kwargs):
+        return {}
+
+    with mock.patch.object(evals.server.SERVER, "start_seconds", 9.9), \
+            mock.patch.object(evals, "run", fake_run_sets):
+        r = evals.run_attempt("t", spec, 1, "stamp", out_dir, None)
+    assert r["server_start_seconds"] == 21.5, r
+
+    with mock.patch.object(evals.server.SERVER, "start_seconds", 9.9), \
+            mock.patch.object(evals, "run", fake_run_leaves):
+        r = evals.run_attempt("t", spec, 1, "stamp", out_dir, None)
+    assert "server_start_seconds" not in r, r
 
 
 def test_run_eval_counts_an_attempt_past_its_limit_as_a_timeout():
@@ -4491,6 +5582,45 @@ def test_eval_command_line_limits_reach_run_eval():
                     evals.main()
                 assert recorded["attempt_limit"] == want[0], (name, recorded)
                 assert recorded["run_limit"] == want[1], (name, recorded)
+
+
+def test_ready_timeout_warning_at_half_the_attempt_limit():
+    server = {"start": ["x"], "ready_timeout": 150}
+    msg = evals.ready_timeout_warning(server, 300)
+    assert msg.startswith("warning: escalation_server.ready_timeout (150 s)"), msg
+    assert "(300 s)" in msg, msg
+    assert evals.ready_timeout_warning({"start": ["x"], "ready_timeout": 149}, 300) == ""
+    assert evals.ready_timeout_warning({"start": ["x"], "ready_timeout": 300}, 300) != ""
+    assert evals.ready_timeout_warning(None, 300) == ""
+    assert evals.ready_timeout_warning(server, None) == ""
+
+
+def test_eval_command_line_prints_the_ready_timeout_warning():
+    import contextlib, io, sys
+
+    class _Out(io.StringIO):
+        def reconfigure(self, **kw):
+            pass
+
+    for argv, want in [(["evals", "--attempt-limit", "300"], True),
+                       (["evals", "--attempt-limit", "0"], False)]:
+        out = _Out()
+
+        def fake_run_eval(*args, **kwargs):
+            return {"results": []}, evals.runs.RUNS_DIR / "evals" / "x.json"
+
+        with mock.patch.object(sys, "argv", argv), \
+                mock.patch.object(evals, "preflight", lambda *a, **kw: None), \
+                mock.patch.object(evals, "run_eval", fake_run_eval), \
+                mock.patch.dict(evals.CONFIG, {"escalation_server": {"start": ["x"], "ready_timeout": 200}}), \
+                contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(io.StringIO()):
+            evals.main()
+        text = out.getvalue()
+        if want:
+            assert "warning: escalation_server.ready_timeout (200 s)" in text, text
+        else:
+            assert "warning: escalation_server.ready_timeout" not in text, text
 
 
 class FailsOn(PromptLLM):
@@ -7295,6 +8425,78 @@ def test_openai_client_ignores_proxies_from_the_environment():
         assert getattr(transport._pool, "_proxy_url", None) is None, "a proxy would receive the prompts"
 
 
+def test_openai_client_does_not_retry_on_its_own():
+    """llm_call retries once itself, within the attempt's deadline; the client's own retries (two by
+    default, with backoff) would add requests the deadline does not count. Fails without max_retries=0."""
+    try:
+        import langchain_openai  # noqa: F401  (optional package, from requirements-openai.txt)
+    except ImportError as exc:
+        if os.environ.get("AGENT_LOOP_REQUIRE_OPENAI") == "1":
+            raise AssertionError("langchain-openai must be installed when AGENT_LOOP_REQUIRE_OPENAI=1") from exc
+        raise unittest.SkipTest("langchain-openai not installed")
+    import http.server
+    import threading
+    from agent_loop import config
+    asked = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            asked.append(self.path)
+            self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            self.send_response(500)  # a status the client retries by default
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=httpd.serve_forever, args=(0.05,), daemon=True).start()
+    try:
+        llm = config.make_llm(f"openai:m@http://127.0.0.1:{httpd.server_address[1]}/v1")
+        try:
+            llm.invoke("p")
+            raise AssertionError("an HTTP 500 was accepted")
+        except AssertionError:
+            raise
+        except Exception:
+            pass
+        assert asked == ["/v1/chat/completions"], asked  # one request: no retry by the client
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_openai_client_passes_a_deadline_cut_on_unwrapped():
+    """A cut can come a moment before the deadline, while expired() is still False, so evals counts it as a
+    timeout by its type alone: the client must raise AttemptTimeout as it is, not wrapped in an openai error."""
+    try:
+        import httpx
+        import langchain_openai  # noqa: F401  (optional package, from requirements-openai.txt)
+    except ImportError as exc:
+        if os.environ.get("AGENT_LOOP_REQUIRE_OPENAI") == "1":
+            raise AssertionError("langchain-openai must be installed when AGENT_LOOP_REQUIRE_OPENAI=1") from exc
+        raise unittest.SkipTest("langchain-openai not installed")
+    from agent_loop import config, deadline
+
+    class Cut(httpx.BaseTransport):
+        def handle_request(self, request):
+            raise deadline.AttemptTimeout("cut a moment before the deadline")
+
+    llm = config.make_llm("openai:m@http://127.0.0.1:9/v1")
+    client = llm.root_client._client
+    assert isinstance(getattr(client, "_transport", None), deadline.DeadlineTransport), "httpx or the client changed: update this check"
+    client._transport = deadline.DeadlineTransport(inner=Cut())  # nothing is sent: the cut comes before any socket
+    now = [100.0]
+    with mock.patch.object(deadline, "_clock", lambda: now[0]), deadline.until(100.5):
+        try:
+            llm.invoke("p")
+        except deadline.AttemptTimeout as exc:
+            assert str(exc) == "cut a moment before the deadline", exc  # the cut itself, not another error
+            assert exc.__cause__ is None and not deadline.expired(), (exc.__cause__, deadline.expired())
+        else:
+            assert False, "the cut call did not raise"
+
+
 def test_ollama_client_ignores_proxies_from_the_environment():
     """Prompts and code go to the local Ollama and nowhere else, even when the shell sets a proxy.
     Fails on a client built without trust_env=False: httpx then picks the proxy up from the environment."""
@@ -7732,7 +8934,7 @@ def test_a_socket_timeout_is_an_attempt_timeout_only_when_the_deadline_set_it():
 def test_escalation_server_started_in_an_attempt_is_stopped_when_the_deadline_passes_during_the_launch():
     from agent_loop import deadline
 
-    now = [100.0]
+    now = [100.0]  # 40 s left: more than the stop reserve, so the server is launched
     launched, stopped = [], []
     server = _escalation_server_for_deadline(launched, stopped, [0.0])
     spec = {"start": ["x"], "ready_timeout": 30}
@@ -7743,7 +8945,7 @@ def test_escalation_server_started_in_an_attempt_is_stopped_when_the_deadline_pa
         return _FakeProc()
 
     server._launch = slow_launch
-    with mock.patch.object(deadline, "_clock", lambda: now[0]), deadline.until(110):
+    with mock.patch.object(deadline, "_clock", lambda: now[0]), deadline.until(140):
         try:
             server.ensure_up("openai:m@http://127.0.0.1:1/v1", spec)
         except deadline.AttemptTimeout:
@@ -7756,6 +8958,7 @@ def test_escalation_server_started_in_an_attempt_is_stopped_when_the_deadline_pa
     server._answers = lambda url: len(launched) >= 2
     server.ensure_up("openai:m@http://127.0.0.1:1/v1", spec)
     assert len(launched) == 2 and server.proc is not None
+    server.shutdown()
 
 
 def test_escalation_server_somebody_else_started_is_not_stopped_past_the_deadline():
@@ -7765,8 +8968,240 @@ def test_escalation_server_somebody_else_started_is_not_stopped_past_the_deadlin
     launched, stopped = [], []
     server = _escalation_server_for_deadline(launched, stopped, [0.0], answers=True)
     with mock.patch.object(deadline, "_clock", lambda: now[0]), deadline.until(100):
-        server.ensure_up("openai:m@http://127.0.0.1:1/v1", {"start": ["x"], "ready_timeout": 30})
+        try:
+            server.ensure_up("openai:m@http://127.0.0.1:1/v1", {"start": ["x"], "ready_timeout": 30})
+            raise AssertionError("the deadline was ignored")
+        except deadline.AttemptTimeout:
+            pass
     assert launched == [] and stopped == [] and server.proc is None
+
+
+def test_escalation_server_asks_nothing_past_the_deadline():
+    from agent_loop import deadline
+
+    now = [100.0]
+    launched, stopped = [], []
+    asked = []
+    server = _escalation_server_for_deadline(launched, stopped, [0.0], answers=True)
+
+    def record(url):
+        asked.append(url)
+        return True
+
+    server._answers = record
+    with mock.patch.object(deadline, "_clock", lambda: now[0]), deadline.until(100):
+        try:
+            server.ensure_up("openai:m@http://127.0.0.1:1/v1", {"start": ["x"], "ready_timeout": 30})
+            raise AssertionError("the deadline was ignored")
+        except deadline.AttemptTimeout:
+            pass
+    assert asked == []
+
+
+def test_escalation_server_holds_its_stop_reserve_from_launch_until_its_stop_is_done():
+    from agent_loop import deadline
+
+    now = [100.0]
+    launched, stopped = [], []
+    up = [False]
+    server = _escalation_server_for_deadline(launched, stopped, [0.0])
+    server._answers = lambda url: up[0]
+    server._launch = lambda argv, log: (launched.append(argv), up.__setitem__(0, True), _FakeProc())[2]
+    with mock.patch.object(deadline, "_clock", lambda: now[0]), deadline.until(200):
+        server.ensure_up("openai:m@http://127.0.0.1:1/v1", {"start": ["x"], "ready_timeout": 30})
+        assert deadline.remaining() == 100 - 32
+        server.shutdown()
+        assert deadline.remaining() == 100
+
+
+def test_escalation_server_releases_its_reserve_when_its_stop_raises():
+    from agent_loop import deadline
+
+    now = [100.0]
+    launched, stopped = [], []
+    up = [False]
+    server = _escalation_server_for_deadline(launched, stopped, [0.0])
+    server._answers = lambda url: up[0]
+    server._launch = lambda argv, log: (launched.append(argv), up.__setitem__(0, True), _FakeProc())[2]
+
+    def bad_stop(proc):
+        raise RuntimeError("stop failed")
+
+    server._stop = bad_stop
+    with mock.patch.object(deadline, "_clock", lambda: now[0]), deadline.until(200):
+        server.ensure_up("openai:m@http://127.0.0.1:1/v1", {"start": ["x"], "ready_timeout": 30})
+        try:
+            server.shutdown()
+        except RuntimeError:
+            pass
+        else:
+            assert False, "no RuntimeError"
+        assert deadline.remaining() == 100
+
+
+def test_escalation_server_keeps_one_reserve_after_relaunching_a_died_server():
+    from agent_loop import deadline
+
+    now = [100.0]
+    launched, stopped = [], []
+    up = [False]
+    server = _escalation_server_for_deadline(launched, stopped, [0.0])
+    server._answers = lambda url: up[0]
+    server._launch = lambda argv, log: (launched.append(argv), up.__setitem__(0, True), _FakeProc())[2]
+    with mock.patch.object(deadline, "_clock", lambda: now[0]), deadline.until(200):
+        server.ensure_up("openai:m@http://127.0.0.1:1/v1", {"start": ["x"], "ready_timeout": 30})
+        assert deadline.remaining() == 100 - 32
+        server.proc.code = 1  # it died: the next ensure_up stops it and starts a new one
+        up[0] = False
+        server.ensure_up("openai:m@http://127.0.0.1:1/v1", {"start": ["x"], "ready_timeout": 30})
+        assert deadline.remaining() == 100 - 32
+        assert len(launched) == 2 and len(stopped) == 1, (launched, stopped)
+
+
+def test_escalation_server_takes_no_reserve_when_the_launch_fails():
+    from agent_loop import deadline
+    from agent_loop.server import InfrastructureError
+
+    now = [100.0]
+    launched, stopped = [], []
+    server = _escalation_server_for_deadline(launched, stopped, [0.0])
+
+    def bad_launch(argv, log):
+        raise OSError("no")
+
+    server._launch = bad_launch
+    with mock.patch.object(deadline, "_clock", lambda: now[0]), deadline.until(200):
+        try:
+            server.ensure_up("openai:m@http://127.0.0.1:1/v1", {"start": ["x"], "ready_timeout": 30})
+        except InfrastructureError:
+            pass
+        else:
+            assert False, "no InfrastructureError"
+        assert deadline.remaining() == 100
+
+
+def test_escalation_server_is_launched_only_when_more_than_its_stop_reserve_is_left():
+    from agent_loop import deadline, server as server_mod
+    reserve = server_mod.SERVER_STOP_RESERVE
+    for extra, launches in ((-1, False), (0, False), (1, True)):
+        now = [100.0]
+        launched, stopped = [], []
+        up = [False]
+        server = _escalation_server_for_deadline(launched, stopped, [0.0])
+        server._answers = lambda url: up[0]
+        server._launch = lambda argv, log: (launched.append(argv), up.__setitem__(0, True), _FakeProc())[2]
+        with mock.patch.object(deadline, "_clock", lambda: now[0]), deadline.until(100 + reserve + extra):
+            try:
+                server.ensure_up("openai:m@http://127.0.0.1:1/v1", {"start": ["x"], "ready_timeout": 30})
+            except deadline.AttemptTimeout as exc:
+                assert not launches, (extra, str(exc))
+                assert "stop reserve" in str(exc), str(exc)
+            else:
+                assert launches, (extra, "launched with no more than the reserve left")
+                assert deadline.remaining() == extra, (extra, deadline.remaining())
+                server.shutdown()
+        assert len(launched) == (1 if launches else 0) and server.proc is None, (extra, launched, server.proc)
+
+
+def test_escalation_server_launch_that_fails_records_its_start_seconds():
+    from agent_loop.server import InfrastructureError
+    srv_now = [0.0]
+    server = _escalation_server_for_deadline([], [], srv_now)
+
+    def bad_launch(argv, log):
+        srv_now[0] += 2.5
+        raise OSError("no")
+
+    server._launch = bad_launch
+    try:
+        server.ensure_up("openai:m@http://127.0.0.1:1/v1", {"start": ["x"], "ready_timeout": 30})
+    except InfrastructureError:
+        pass
+    else:
+        assert False, "no InfrastructureError"
+    assert server.start_seconds == 2.5 and server.proc is None, (server.start_seconds, server.proc)
+
+
+def test_escalation_server_left_up_by_an_earlier_block_gets_its_stop_reserve_back():
+    from agent_loop import deadline, server as server_mod
+
+    for name, died, first_in_a_block in (("still up and answering", False, True), ("died since", True, True),
+                                         ("started outside any attempt", False, False)):
+        now = [100.0]
+        launched, stopped = [], []
+        server = _escalation_server_for_deadline(launched, stopped, now)  # the server and the deadline share one clock
+
+        def answers(url):
+            return bool(launched) and server.proc is not None and server.proc.code is None
+
+        def stop(proc):
+            stopped.append((proc, deadline.remaining()))
+
+        server._answers, server._stop = answers, stop
+        settings = {"start": ["x"], "ready_timeout": 30}
+        with mock.patch.object(deadline, "_clock", lambda: now[0]):
+            # an earlier attempt, or no attempt, starts the server and ends without stopping it
+            with deadline.until(1000) if first_in_a_block else contextlib.nullcontext():
+                server.ensure_up("openai:m@http://127.0.0.1:1/v1", settings)
+            first_hold = server._hold
+            first = server.proc
+            if died:
+                first.code = 1
+            with deadline.until(200):
+                server.ensure_up("openai:m@http://127.0.0.1:1/v1", settings)
+                assert deadline.remaining() == 100 - server_mod.SERVER_STOP_RESERVE, (name, deadline.remaining())
+                assert deadline.holding(server._hold), name
+                if died:  # the dead server's stop had its reserve in this block
+                    assert stopped == [(first, 100 - server_mod.SERVER_STOP_RESERVE)], (name, stopped)
+                    assert len(launched) == 2, (name, launched)
+                else:
+                    assert stopped == [] and len(launched) == 1, (name, stopped, launched)
+                server.shutdown()
+            assert not deadline.holding(first_hold), (name, "the old reserve came back after the block")
+        assert server.proc is None, name
+
+
+def test_escalation_server_ready_wait_is_cut_by_its_stop_reserve():
+    from agent_loop import deadline
+
+    now = [100.0]
+    slept = [0.0]
+    server = _escalation_server_for_deadline([], [], slept)
+    try:
+        with mock.patch.object(deadline, "_clock", lambda: now[0]), deadline.until(140):
+            server.ensure_up("openai:m@http://127.0.0.1:1/v1", {"start": ["x"], "ready_timeout": 60})
+    except deadline.AttemptTimeout as exc:
+        assert "within 8 s" in str(exc), str(exc)
+    else:
+        assert False, "no AttemptTimeout"
+    assert slept[0] < 10, slept
+
+
+def test_escalation_server_ready_wait_asks_nothing_once_the_reserved_deadline_is_reached():
+    from agent_loop import deadline, server as server_mod
+
+    for overshoot in (0.0, 0.001):  # a sleep that lands on the end, and one that passes it by a moment
+        now = [100.0]
+        asked, stopped = [], []
+        server = _escalation_server_for_deadline([], stopped, now)  # the server and the deadline share one clock
+        server._sleep = lambda s: now.__setitem__(0, now[0] + s + overshoot)
+
+        def answers(url):
+            asked.append((now[0], deadline.quick(3)))
+            return False
+
+        server._answers = answers
+        with mock.patch.object(deadline, "_clock", lambda: now[0]), \
+                deadline.until(140 + server_mod.SERVER_STOP_RESERVE):  # 40 s left once the reserve is held
+            try:
+                server.ensure_up("openai:m@http://127.0.0.1:1/v1", {"start": ["x"], "ready_timeout": 60})
+            except deadline.AttemptTimeout as exc:
+                assert "within 40 s" in str(exc), str(exc)
+            else:
+                assert False, (overshoot, "no AttemptTimeout")
+        end = 140.0
+        assert asked and all(at < end and given <= end - at + 1e-9 for at, given in asked), (overshoot, asked)
+        assert len(stopped) == 1 and server.proc is None, (overshoot, stopped, server.proc)
 
 
 def test_project_test_limit_is_taken_after_the_self_check_and_the_image_build():
@@ -7786,7 +9221,7 @@ def test_project_test_limit_is_taken_after_the_self_check_and_the_image_build():
 
         ws = _SCRATCH / "deadline-sandbox-late" / str(advance)
         ws.mkdir(parents=True, exist_ok=True)
-        with mock.patch.object(deadline, "_clock", lambda: now[0]), deadline.until(105), _docker_mode():
+        with mock.patch.object(deadline, "_clock", lambda: now[0]), deadline.until(127), _docker_mode():
             with mock.patch.object(sandbox.subprocess, "run", fake_run):
                 if want is None:
                     try:
@@ -7799,6 +9234,236 @@ def test_project_test_limit_is_taken_after_the_self_check_and_the_image_build():
                     sandbox.run_project_tests(ws, "pytest", [])
         runs = [timeout for cmd, timeout in seen if cmd == ["docker", "run"]]
         assert runs == ([want] if want else []), (advance, seen)
+
+
+def test_docker_test_run_keeps_the_container_stop_reserve():
+    from agent_loop import deadline
+
+    now = [100.0]
+    seen = []
+
+    def fake_run(cmd, **kw):
+        seen.append(kw["timeout"])
+        return SimpleNamespace(returncode=0, stdout="ALL TESTS PASSED", stderr="")
+
+    with mock.patch.object(deadline, "_clock", lambda: now[0]), deadline.until(200), \
+            mock.patch.object(checks, "TEST_TIMEOUT", 1000), _docker_mode():
+        with mock.patch.object(checks.subprocess, "run", fake_run):
+            checks._execute("print(1)")
+        assert seen == [78], seen
+        assert deadline.remaining() == 100
+
+
+def test_docker_test_run_is_not_started_when_only_the_reserve_is_left():
+    from agent_loop import deadline
+
+    def fake_run(cmd, **kw):
+        raise AssertionError("subprocess.run must not be called")
+
+    with mock.patch.object(deadline, "_clock", lambda: 100.0), \
+            deadline.until(100 + checks.CONTAINER_STOP_RESERVE), \
+            mock.patch.object(checks, "TEST_TIMEOUT", 1000), _docker_mode():
+        with mock.patch.object(checks.subprocess, "run", fake_run):
+            try:
+                checks._execute("print(1)")
+            except deadline.AttemptTimeout:
+                pass
+            else:
+                assert False, "no AttemptTimeout"
+
+
+def test_project_test_run_keeps_the_container_stop_reserve():
+    from agent_loop import deadline
+
+    now = [100.0]
+    seen = []
+
+    def fake_run(cmd, **kw):
+        seen.append((list(cmd[:2]), kw.get("timeout")))
+        if list(cmd[:2]) == ["docker", "image"]:
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        return SimpleNamespace(returncode=0, stdout="3 passed", stderr="")
+
+    ws = _SCRATCH / "deadline-sandbox-reserve"
+    ws.mkdir(parents=True, exist_ok=True)
+    with mock.patch.object(deadline, "_clock", lambda: now[0]), deadline.until(200), \
+            mock.patch.dict(sandbox.CONFIG, {"project_test_timeout": 1000}), _docker_mode():
+        with mock.patch.object(sandbox.subprocess, "run", fake_run):
+            sandbox.run_project_tests(ws, "pytest", [])
+    runs = [timeout for cmd, timeout in seen if cmd == ["docker", "run"]]
+    assert runs == [78], seen
+
+def test_project_test_run_is_not_started_when_only_the_reserve_is_left():
+    from agent_loop import deadline
+
+    seen = []
+
+    def fake_run(cmd, **kw):
+        seen.append(list(cmd[:2]))
+        if list(cmd[:2]) == ["docker", "image"]:
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        raise AssertionError(f"{cmd[:2]} must not run with only the reserve left")
+
+    ws = _SCRATCH / "deadline-sandbox-reserve-left"
+    ws.mkdir(parents=True, exist_ok=True)
+    with mock.patch.object(deadline, "_clock", lambda: 100.0), \
+            deadline.until(100 + checks.CONTAINER_STOP_RESERVE), \
+            mock.patch.dict(sandbox.CONFIG, {"project_test_timeout": 1000}), _docker_mode():
+        with mock.patch.object(sandbox.subprocess, "run", fake_run):
+            try:
+                sandbox.run_project_tests(ws, "pytest", [])
+            except deadline.AttemptTimeout:
+                pass
+            else:
+                assert False, "no AttemptTimeout"
+    assert ["docker", "run"] not in seen, seen
+
+
+def test_run_attempt_counts_a_test_run_cut_by_the_container_reserve_as_a_timeout():
+    import pathlib, tempfile
+
+    from agent_loop import deadline
+
+    spec = SimpleNamespace(task="x", tests=[], kind="code", query=None, max_papers=None,
+                           project=None, test_command=None, requirements=[], protected=[])
+    for name, ends_at, cut in (("the reserve cut the run", 178.0, True),
+                               ("the run ended before the cut", 150.0, False)):
+        for runner in ("project", "code"):
+            now = [100.0]
+            seen = []
+
+            def fake_run(cmd, **kw):
+                seen.append((list(cmd[:2]), kw.get("timeout")))
+                if list(cmd[:2]) == ["docker", "image"]:
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+                if list(cmd[:2]) == ["docker", "run"]:
+                    now[0] = ends_at
+                    if cut:
+                        raise subprocess.TimeoutExpired(cmd, kw["timeout"])
+                    return SimpleNamespace(returncode=0, stdout="ALL TESTS PASSED", stderr="")
+                return SimpleNamespace(returncode=0, stdout="", stderr="")  # docker kill
+
+            def fake_graph(*args, **kwargs):
+                if runner == "project":
+                    ws = _SCRATCH / "deadline-cut-by-reserve"
+                    ws.mkdir(parents=True, exist_ok=True)
+                    sandbox.run_project_tests(ws, "pytest", [])
+                else:
+                    checks.run_tests("x = 1", ["assert x == 1"])
+                deadline.check()  # the step boundary after the check node
+                return {}
+
+            out_dir = pathlib.Path(tempfile.mkdtemp(dir=_SCRATCH))
+            with mock.patch.object(deadline, "_clock", lambda: now[0]), \
+                    mock.patch.dict(sandbox.CONFIG, {"project_test_timeout": 1000}), \
+                    mock.patch.object(checks, "TEST_TIMEOUT", 1000), _docker_mode(), \
+                    mock.patch.object(sandbox.subprocess, "run", fake_run), \
+                    mock.patch.object(evals, "run", fake_graph):
+                r = evals.run_attempt("t", spec, 1, "stamp", out_dir, None, deadline_at=200)
+            runs = [timeout for cmd, timeout in seen if cmd == ["docker", "run"]]
+            assert runs == [78], (name, runner, seen)  # 100 s left, 22 s of it kept for the container stop
+            assert (r["result"] == "timeout") is cut, (name, runner, r)
+
+
+def test_test_run_that_ends_in_time_keeps_its_time_even_when_the_container_stop_crosses_the_reserve():
+    from agent_loop import deadline
+
+    for runner in ("project", "code"):
+        now = [100.0]
+
+        def fake_run(cmd, **kw):
+            if list(cmd[:2]) == ["docker", "image"]:
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+            if list(cmd[:2]) == ["docker", "run"]:
+                now[0] = 130.0  # the run's own 30 s limit, well before the moved deadline at 178
+                raise subprocess.TimeoutExpired(cmd, kw["timeout"])
+            if list(cmd[:2]) == ["docker", "kill"]:
+                now[0] = 185.0  # a slow stop that runs past the moved deadline
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        ws = _SCRATCH / "deadline-stop-crosses-reserve"
+        ws.mkdir(parents=True, exist_ok=True)
+        with mock.patch.object(deadline, "_clock", lambda: now[0]), deadline.until(200), \
+                mock.patch.dict(sandbox.CONFIG, {"project_test_timeout": 30}), \
+                mock.patch.object(checks, "TEST_TIMEOUT", 30), _docker_mode(), \
+                mock.patch.object(sandbox.subprocess, "run", fake_run):
+            if runner == "project":
+                ok, why = sandbox.run_project_tests(ws, "pytest", [])
+            else:
+                ok, why = checks.run_tests("x = 1", ["assert x == 1"])
+            assert not ok and "timeout after 30s" in why, (runner, why)
+            assert not deadline.expired() and deadline.remaining() == 15, (runner, deadline.remaining())
+
+
+def test_slowest_container_stop_ends_a_second_before_the_attempts_deadline():
+    from agent_loop import deadline
+
+    for runner in ("project", "code"):
+        now = [100.0]
+        seen = []
+
+        def fake_run(cmd, **kw):
+            seen.append(cmd[1])
+            if cmd[1] == "image":
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+            now[0] += kw["timeout"]  # the run, the kill and the rm each take all the time they may
+            raise subprocess.TimeoutExpired(cmd, kw["timeout"])
+
+        ws = _SCRATCH / "deadline-slowest-stop"
+        ws.mkdir(parents=True, exist_ok=True)
+        with mock.patch.object(deadline, "_clock", lambda: now[0]), deadline.until(200), \
+                mock.patch.dict(sandbox.CONFIG, {"project_test_timeout": 1000}), \
+                mock.patch.object(checks, "TEST_TIMEOUT", 1000), _docker_mode(), \
+                mock.patch.object(checks.time, "sleep", lambda s: now.__setitem__(0, now[0] + s)), \
+                mock.patch.object(sandbox.subprocess, "run", fake_run):
+            if runner == "project":
+                sandbox.run_project_tests(ws, "pytest", [])
+            else:
+                checks.run_tests("x = 1", ["assert x == 1"])
+        assert seen[-3:] == ["run", "kill", "rm"], (runner, seen)
+        assert now[0] == 199.0, (runner, now[0])
+
+
+def test_sandbox_self_check_cut_by_the_container_reserve_ends_the_attempt():
+    from agent_loop import deadline
+
+    now = [100.0]
+
+    def fake_run(cmd, **kw):
+        if list(cmd[:2]) == ["docker", "run"]:
+            now[0] = 100.0 + kw["timeout"]  # the probe ran until the reserve cut it
+            raise subprocess.TimeoutExpired(cmd, kw["timeout"])
+        return SimpleNamespace(returncode=0, stdout="", stderr="")  # docker kill
+
+    with mock.patch.object(deadline, "_clock", lambda: now[0]), deadline.until(200), \
+            mock.patch.object(checks, "TEST_TIMEOUT", 1000), _docker_mode(verified=False), \
+            mock.patch.object(checks.subprocess, "run", fake_run):
+        ok, why = checks.verify_sandbox()
+        assert not ok and "self-check timed out" in why, why
+        assert checks._VERIFIED is False and now[0] == 178.0, (checks._VERIFIED, now[0])
+        try:
+            deadline.check()
+        except deadline.AttemptTimeout:
+            pass
+        else:
+            assert False, "the attempt went on after its self-check was cut"
+
+
+def test_local_test_run_takes_no_reserve():
+    from agent_loop import deadline
+
+    now = [100.0]
+    seen = []
+
+    def fake_run(cmd, **kw):
+        seen.append(kw["timeout"])
+        return SimpleNamespace(returncode=0, stdout="ALL TESTS PASSED", stderr="")
+
+    with mock.patch.object(deadline, "_clock", lambda: now[0]), deadline.until(200), \
+            mock.patch.object(checks, "SANDBOX", "local"), mock.patch.object(checks, "TEST_TIMEOUT", 1000):
+        with mock.patch.object(checks.subprocess, "run", fake_run):
+            checks._execute("print(1)")
+    assert seen == [100], seen
 
 
 def test_llm_retry_wait_is_cut_at_the_deadline_and_makes_no_second_call():
@@ -7939,6 +9604,271 @@ def test_the_arxiv_client_keeps_the_proxies_of_the_environment_and_cuts_every_co
             assert isinstance(via._pool._network_backend, deadline._DeadlineBackend)
 
 
+def test_the_name_lookup_stops_at_the_deadline():
+    from agent_loop import deadline
+    import socket, threading
+
+    class Backend:
+        def __init__(self):
+            self.calls = []
+
+        def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+            self.calls.append((host, port))
+            raise AssertionError("the backend must not be reached")
+
+    release = threading.Event()
+
+    def fake(host, port, *args, **kwargs):
+        release.wait(5)
+        return []
+
+    backend = Backend()
+    now = [100.0]
+    with mock.patch.object(deadline, "_clock", lambda: now[0]):
+        with mock.patch.object(socket, "getaddrinfo", fake):
+            try:
+                with deadline.until(100.05):
+                    deadline._DeadlineBackend(backend, look_up_names=True).connect_tcp("arxiv.example", 443,
+                                                                                       timeout=60)
+            except deadline.AttemptTimeout:
+                pass
+            else:
+                raise AssertionError("the name lookup did not stop at the deadline")
+            finally:
+                release.set()
+    assert backend.calls == [], backend.calls
+
+
+def test_each_looked_up_address_is_tried_in_turn():
+    from agent_loop import deadline
+    import httpcore, socket
+
+    class Stream:
+        def read(self, n, timeout=None):
+            return b"x"
+
+    class Backend:
+        def __init__(self, refuse=()):
+            self.calls = []
+            self.refuse = refuse
+
+        def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+            self.calls.append((host, port))
+            if host in self.refuse:
+                raise httpcore.ConnectError("refused")
+            return Stream()
+
+    def fake(host, port, *args, **kwargs):
+        return [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::1", 443, 0, 0)),
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443)),
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))]
+
+    now = [100.0]
+    with mock.patch.object(deadline, "_clock", lambda: now[0]):
+        with mock.patch.object(socket, "getaddrinfo", fake):
+            backend = Backend(refuse={"::1"})
+            with deadline.until(130):
+                stream = deadline._DeadlineBackend(backend, look_up_names=True).connect_tcp("arxiv.example", 443,
+                                                                                             timeout=60)
+            assert stream is not None
+            assert backend.calls == [("::1", 443), ("127.0.0.1", 443)], backend.calls
+            backend = Backend(refuse={"::1", "127.0.0.1"})
+            with deadline.until(130):
+                try:
+                    deadline._DeadlineBackend(backend, look_up_names=True).connect_tcp("arxiv.example", 443,
+                                                                                       timeout=60)
+                except httpcore.ConnectError:
+                    pass
+                else:
+                    raise AssertionError("every address refused, yet no ConnectError")
+            assert backend.calls == [("::1", 443), ("127.0.0.1", 443)], backend.calls
+
+
+def test_a_failed_name_lookup_is_a_connect_error():
+    from agent_loop import deadline
+    import httpcore, socket
+
+    class Backend:
+        def __init__(self):
+            self.calls = []
+
+        def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+            self.calls.append((host, port))
+            raise AssertionError("the backend must not be reached")
+
+    def fake(host, port, *args, **kwargs):
+        raise socket.gaierror("no such host")
+
+    backend = Backend()
+    now = [100.0]
+    with mock.patch.object(deadline, "_clock", lambda: now[0]):
+        with mock.patch.object(socket, "getaddrinfo", fake):
+            with deadline.until(130):
+                try:
+                    deadline._DeadlineBackend(backend, look_up_names=True).connect_tcp("arxiv.example", 443,
+                                                                                       timeout=60)
+                except httpcore.ConnectError:
+                    pass
+                else:
+                    raise AssertionError("a failed name lookup did not raise ConnectError")
+    assert backend.calls == [], backend.calls
+
+
+def test_a_name_lookup_with_no_address_is_a_connect_error():
+    from agent_loop import deadline
+    import httpcore, socket
+
+    class Backend:
+        def __init__(self):
+            self.calls = []
+
+        def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+            self.calls.append((host, port))
+            raise AssertionError("the backend must not be reached")
+
+    def fake(host, port, *args, **kwargs):
+        return []
+
+    backend = Backend()
+    now = [100.0]
+    with mock.patch.object(deadline, "_clock", lambda: now[0]):
+        with mock.patch.object(socket, "getaddrinfo", fake):
+            with deadline.until(130):
+                try:
+                    deadline._DeadlineBackend(backend, look_up_names=True).connect_tcp("arxiv.example", 443,
+                                                                                       timeout=60)
+                except httpcore.ConnectError:
+                    pass
+                else:
+                    raise AssertionError("a name lookup with no address did not raise ConnectError")
+    assert backend.calls == [], backend.calls
+
+
+def test_a_timed_out_address_moves_on_to_the_next_one():
+    from agent_loop import deadline
+    import httpcore, socket
+
+    class Stream:
+        def read(self, n, timeout=None):
+            return b"x"
+
+    class Backend:
+        def __init__(self, refuse=(), time_out=()):
+            self.calls = []
+            self.refuse = refuse
+            self.time_out = time_out
+
+        def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+            self.calls.append((host, port))
+            if host in self.refuse:
+                raise httpcore.ConnectError("refused")
+            if host in self.time_out:
+                raise httpcore.ConnectTimeout("timed out")
+            return Stream()
+
+    def fake(host, port, *args, **kwargs):
+        return [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::1", 443, 0, 0)),
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443)),
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))]
+
+    now = [100.0]
+    with mock.patch.object(deadline, "_clock", lambda: now[0]):
+        with mock.patch.object(socket, "getaddrinfo", fake):
+            backend = Backend(time_out={"::1"})
+            with deadline.until(1000):
+                stream = deadline._DeadlineBackend(backend, look_up_names=True).connect_tcp("arxiv.example", 443,
+                                                                                             timeout=10)
+            assert stream is not None
+            assert backend.calls == [("::1", 443), ("127.0.0.1", 443)], backend.calls
+            backend = Backend(time_out={"::1", "127.0.0.1"})
+            with deadline.until(1000):
+                try:
+                    deadline._DeadlineBackend(backend, look_up_names=True).connect_tcp("arxiv.example", 443,
+                                                                                        timeout=10)
+                except httpcore.ConnectTimeout:
+                    pass
+                else:
+                    raise AssertionError("every address timed out, yet no ConnectTimeout")
+            assert backend.calls == [("::1", 443), ("127.0.0.1", 443)], backend.calls
+            backend = Backend(time_out={"::1"})
+            with deadline.until(130):
+                try:
+                    deadline._DeadlineBackend(backend, look_up_names=True).connect_tcp("arxiv.example", 443,
+                                                                                        timeout=60)
+                except deadline.AttemptTimeout:
+                    pass
+                else:
+                    raise AssertionError("a timeout on the time left did not end the attempt")
+            assert backend.calls == [("::1", 443)], backend.calls  # the time left ran out: no other address is tried
+
+
+def test_a_name_lookup_error_that_is_not_an_oserror_is_a_connect_error():
+    from agent_loop import deadline
+    import httpcore, socket
+
+    class Backend:
+        def __init__(self):
+            self.calls = []
+
+        def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+            self.calls.append((host, port))
+            raise AssertionError("the backend must not be reached")
+
+    def fake(host, port, *args, **kwargs):
+        raise UnicodeError("label empty or too long")
+
+    backend = Backend()
+    now = [100.0]
+    with mock.patch.object(deadline, "_clock", lambda: now[0]):
+        with mock.patch.object(socket, "getaddrinfo", fake):
+            with deadline.until(130):
+                try:
+                    deadline._DeadlineBackend(backend, look_up_names=True).connect_tcp("arxiv.example", 443,
+                                                                                        timeout=60)
+                except httpcore.ConnectError as exc:
+                    assert "UnicodeError" in str(exc), str(exc)
+                    assert isinstance(exc.__cause__, UnicodeError), exc.__cause__
+                else:
+                    raise AssertionError("a lookup UnicodeError did not raise ConnectError")
+    assert backend.calls == [], backend.calls
+
+
+def test_names_are_looked_up_only_by_the_arxiv_client_and_only_under_a_deadline():
+    from agent_loop import deadline, research
+    import socket
+
+    class Backend:
+        def __init__(self):
+            self.calls = []
+
+        def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+            self.calls.append((host, port))
+
+    calls = []
+
+    def fake(host, port, *args, **kwargs):
+        calls.append((host, port))
+        return []
+
+    with mock.patch.object(deadline, "_clock", lambda: 100.0):
+        with mock.patch.object(socket, "getaddrinfo", fake):
+            backend = Backend()
+            with deadline.until(130):
+                deadline._DeadlineBackend(backend).connect_tcp("h", 1, timeout=60)
+            assert backend.calls == [("h", 1)], backend.calls
+            backend = Backend()
+            with deadline.until(None):
+                deadline._DeadlineBackend(backend, look_up_names=True).connect_tcp("h", 1, timeout=60)
+            assert backend.calls == [("h", 1)], backend.calls
+            assert calls == [], calls
+
+    with mock.patch.dict(os.environ):
+        for name in _NO_PROXY_ENV:
+            os.environ.pop(name, None)
+        with research._client() as client:
+            assert client._transport._pool._network_backend._look_up_names is True
+
+
 def test_a_retry_after_header_is_dropped_only_while_a_deadline_is_set():
     """The openai client sleeps for as long as that header says (up to two minutes), past any deadline."""
     import httpx
@@ -7987,7 +9917,7 @@ def test_the_ready_wait_ends_cleanly_when_its_end_falls_between_two_clock_reads(
     from agent_loop.server import InfrastructureError
     slept, stopped = [], []
     server = _escalation_server_for_deadline([], stopped, [0.0])
-    reads = iter([0.0, 4.999, 5.001] + [6.0] * 20)  # the end is 5.0: not reached yet, then passed
+    reads = iter([0.0, 0.0, 4.999, 5.001] + [6.0] * 20)  # the launch time, then the end is 5.0: not reached yet, then passed
     server._clock = lambda: next(reads)
 
     def sleep(seconds):
@@ -8009,7 +9939,16 @@ def test_quick_local_requests_get_at_most_the_time_left_and_their_own_limit_past
     seen = []
 
     class Client:
-        def __init__(self, **kw):
+        def __init__(self, *args, **kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url, **kw):
             seen.append(kw["timeout"])
             raise httpx.ConnectError("down")
 
@@ -8018,12 +9957,28 @@ def test_quick_local_requests_get_at_most_the_time_left_and_their_own_limit_past
         raise httpx.ConnectError("down")
     with mock.patch.object(deadline, "_clock", lambda: 100.0), mock.patch.object(httpx, "Client", Client), \
             mock.patch.object(server_mod.httpx, "get", get), mock.patch.dict(os.environ, {"OLLAMA_HOST": "127.0.0.1:9"}):
-        # past the deadline the server is being stopped: the check that it is silent must still work
-        for at, want in ((None, [3, 5]), (101, [1, 1]), (160, [3, 5]), (100, [3, 5]), (90, [3, 5])):
+        # past the deadline the server check still works (the server is being stopped); the unload asks nothing
+        for at, want in ((None, [3, 5]), (101, [1, 1]), (160, [3, 5]), (100, [3]), (90, [3])):
             seen.clear()
             with deadline.until(at):
                 assert server_mod.answers("http://127.0.0.1:1/v1") is False
                 assert config.unload_ollama_models() == []
+            assert seen == want, (at, seen)
+
+def test_the_port_check_gets_at_most_the_time_left_and_its_own_second_past_the_deadline():
+    import socket
+    from agent_loop import deadline, server as server_mod
+    seen = []
+
+    def fake(address, timeout=None, *args, **kw):
+        seen.append(timeout)
+        raise OSError("refused")
+    with mock.patch.object(deadline, "_clock", lambda: 100.0), mock.patch.object(socket, "create_connection", fake):
+        # past the deadline the check keeps its 1 s: it runs while a stopped server's port is watched
+        for at, want in ((None, [1]), (100.5, [0.5]), (160, [1]), (100, [1]), (90, [1])):
+            seen.clear()
+            with deadline.until(at):
+                assert server_mod._port_open("http://127.0.0.1:1/v1") is False
             assert seen == want, (at, seen)
 
 
@@ -8041,7 +9996,7 @@ def test_docker_commands_around_a_test_run_cannot_wait_forever():
     ws = _SCRATCH / "docker-waits"
     ws.mkdir(parents=True, exist_ok=True)
     stop = checks.DOCKER_STOP_TIMEOUT
-    for at, look, run in ((None, sandbox.INSPECT_TIMEOUT, checks.CONFIG["project_test_timeout"]), (105, 5, 5)):
+    for at, look, run in ((None, sandbox.INSPECT_TIMEOUT, checks.CONFIG["project_test_timeout"]), (127, 27, 5)):
         seen.clear()
         with mock.patch.object(deadline, "_clock", lambda: 100.0), deadline.until(at), _docker_mode(), \
                 mock.patch.object(checks.time, "sleep", lambda s: None), mock.patch.object(sandbox.subprocess, "run", fake_run):

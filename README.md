@@ -66,7 +66,7 @@ Before an escalation to an `openai:` model, if `<address>/models` does not answe
 `ready_timeout` is the wait in seconds (default 300). If something else already accepts connections at that address,
 the loop does not launch onto it: the run ends with an `InfrastructureError`. Right after the call, even one that
 fails, the loop stops the server, with the processes it started, waits for them to exit (how long is below), and then
-waits up to 30 s more until nothing listens at the address, so the Ollama models get the GPU back for the next step (it
+waits up to 10 s more until nothing listens at the address, so the Ollama models get the GPU back for the next step (it
 says so on stderr if something still listens there after that, or, on Windows, if the job object that holds the server
 cannot be used: a running launcher is still stopped with its tree, but what an exited launcher left behind is not);
 the next escalation starts it again. It stops only a server the loop started; a server you started yourself is never
@@ -76,7 +76,7 @@ attempt's time limit cut the wait: then it is a `timeout`). A launcher that exit
 with code 0 is not an error, since it may have left the server running; the loop still stops what the launcher left
 behind, also when it exits with an error and before it starts the launcher again, and it waits until nothing listens
 at the old server's address before it does. On Windows, the launcher starts suspended, is put in a job object and only
-then runs, so every process it starts is in the job, and the stop terminates the job and waits (up to 30 s) until no
+then runs, so every process it starts is in the job, and the stop terminates the job and waits (up to 10 s) until no
 process in it is running (it says so on stderr if some still are). If the job cannot be created or used, a
 still-running launcher is stopped with its tree (`taskkill /T`) and nothing else is signalled.
 
@@ -90,15 +90,18 @@ exited. Zombies of the group do not count as members when waiting.
 
 If the process table (`/proc` or `ps`) cannot be read, an exited launcher cannot be told from a running member, so the
 group gets SIGKILL and the launcher is reaped right after it, during the stop: as soon as the wait for the group finds
-the table unreadable, or at the end of the 30-second grace period after SIGTERM when the launcher's exit was not seen.
+the table unreadable, or at the end of the 10-second grace period after SIGTERM when the launcher's exit was not seen.
 The launcher is checked again before every group signal: one that something else reaped, before or during the stop,
 gets no further group signal, only a warning; if that is seen right after the launcher's processes are listed, none of
 them is signalled either. The group gets SIGKILL once; only when the table is lost after that SIGKILL does it get a
 second one right before the launcher is reaped.
 
-On POSIX, stopping the processes takes at most about 90 s (everything stuck and the table lost late in the wait); the
-wait until nothing listens at the address can add up to 30 s. That leaves out the time `ps` itself takes where there is
-no `/proc` (each call may take up to its 30 s timeout if it hangs).
+Stopping the processes takes at most 20 s on every platform, `ps` calls included (each may take up to 10 s, cut to what is
+left of the 20 s, and none runs once they are spent; no pause runs past the 20 s); the wait until nothing listens at the
+address can add up to 10 s, plus its last port check of up to 1 s for each address the server's name has (`localhost`
+can have two). An eval attempt keeps 32 s back from its deadline (20 s, 10 s and 2 s for that last check) while a server
+is up that the attempt started or, once the attempt escalates, that an earlier attempt started and the loop still tracks,
+so the stop fits inside the attempt's time limit (see "Time limits" under Evals).
 
 On macOS, starting the server needs Python 3.13 or newer: older versions lack `os.waitid` there, which tells that the
 launcher exited without reaping it. Without it the loop does not start the server and the run ends with an
@@ -401,9 +404,11 @@ harness checks first).
   95% interval (`agent_loop/paired.py`). An attempt is paired with the same task and attempt number in
   the other report; the interval comes from resampling those pairs 10,000 times with a fixed seed, so the
   same two reports always print the same numbers. "includes 0: yes" means no change is within the
-  interval. Attempts that only one report has are left out and counted, and a report that stopped early
-  is flagged. The two attempts of a pair are independent runs, so pairing by number only keeps task
-  difficulty out of the difference; it does not make them matched samples. The interval says nothing
+  interval. Attempts that only one report has are left out and counted, a report that stopped early
+  is flagged, and two reports with different attempt limits get a note that their pass rates are not
+  comparable (a report without `attempt_limit`, from before the limit, counts as no limit). The two
+  attempts of a pair are independent runs, so pairing by number only keeps task difficulty out of the
+  difference; it does not make them matched samples. The interval says nothing
   about runs made on other days or machines.
 - `--only a,b` picks tasks, `--attempts N` repeats each, `--budget TOKENS` stops an attempt at the
   first node boundary after its total passes that number.
@@ -413,17 +418,33 @@ harness checks first).
   running then is cut at it, and the report says why it stopped under `stopped`. `0` turns either
   limit off, and the report records both. The cut lands where the attempt waits: each socket read,
   write and connect of a model request or of the arXiv fetch, the retry wait after a model error, a
-  sandbox test run, an image build or the escalation server's start; otherwise the run stops at its
-  next step. Some things come on top of the limit: stopping the escalation server, when the attempt
-  started it, and waiting until nothing listens at its address (the bounds are under "Starting the
-  server on demand"), stopping a cut test container (about a minute at most), the `ollama_gpu_only`
-  check after a call (5 s for each wait), the Ollama unload before an `openai:` escalation server is
-  used (each of its requests can take up to 5 s, also past the limit), each check of whether the
-  escalation server answers (up to 3 s), a check that nothing else listens at its address before it is
-  started (up to 1 s), a pause of up to 1 s between the `openai` client's own
-  retries, and the name lookup of the arXiv host, which the operating system bounds.
-  An attempt counts as escalated once its escalation call has started, even if that call then fails
-  or is cut, so older reports can show fewer escalations for attempts that ended in an error.
+  sandbox test run, an image check or build, or the escalation server's start; otherwise the run
+  stops at its next step. Cleanup that must finish is paid for inside the limit: 32 s are kept back
+  from the attempt's deadline while an escalation server is up that the attempt started or, once the
+  attempt escalates, that an earlier attempt started and the loop still tracks (the stop, 20 s at
+  most, the wait until nothing listens at its address, 10 s, and 2 s for its last port check, which
+  takes up to 1 s for each address the server's name has; see "Starting the server on demand"); the
+  server is not started when no more than that is left, and its readiness is not asked once the
+  deadline with those 32 s held has arrived. While a test container runs, 22 s are kept back
+  (`docker kill` and `docker rm -f`, 10 s each, the 1 s pause between them, and 1 s to spare; a test
+  run is not started when no more than that is left). So the attempt's own work is cut that much
+  earlier and the cleanup still ends by the limit. Work cut that way ends the attempt: when that
+  earlier deadline has arrived by the time the cleanup begins, the time kept back is not given back
+  and the attempt counts as `timeout`; work that ended before it keeps the time left, even when its
+  cleanup runs past that deadline. The timeouts of the short local checks are cut to the time left.
+  They hold for each step (connecting, each read), not for the whole check, so an answer that comes
+  in pieces can take longer: the `ollama_gpu_only` check after a call (5 s, skipped once the
+  deadline has passed), the Ollama unload before an `openai:` escalation (5 s, no request sent once
+  the deadline has passed), the check whether the escalation server answers (3 s) and the check that
+  nothing else listens at its address before it is started (1 s for each address the server's name
+  has). The `openai` client makes no retries of its own (`max_retries=0`), and the arXiv fetch looks
+  up the host's address in a background thread whose wait stops at the deadline, then tries each
+  address in turn, moving on from one that refuses or times out. Each attempt in which the loop
+  started the escalation server records `server_start_seconds`, how long that start took (also one
+  that failed), and before the first attempt `evals.py` warns when `escalation_server.ready_timeout`
+  is at least half of `--attempt-limit`, since a slow start can then use up most of an attempt. An
+  attempt counts as escalated once its escalation call has started, even if that call then fails or
+  is cut, so older reports can show fewer escalations for attempts that ended in an error.
 - **Experiments are small patches.** `AGENT_LOOP_CONFIG` names a YAML file layered over
   `config.yaml` (models and `model_options` merge key by key), so it holds only the difference.
   `experiments/` has `control` (the current `config.yaml`), `think-default` (the escalation

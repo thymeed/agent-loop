@@ -141,13 +141,15 @@ def run_project_tests(workspace: Path, command: str, requirements: list[str]) ->
     try:
         image = ensure_image(requirements)
         name = f"agent-loop-{uuid.uuid4().hex[:12]}"
-        timeout = deadline.cap(CONFIG["project_test_timeout"])  # after the self-check and the build, which take time
-        try:
-            proc = subprocess.run(project_docker_cmd(name, workspace, image, command),
-                                  capture_output=True, encoding="utf-8", errors="replace", timeout=timeout, check=False)
-        except subprocess.TimeoutExpired:
-            checks.stop_container(name)
-            return False, f"timeout after {timeout:g}s"
+        with deadline.reserve(checks.CONTAINER_STOP_RESERVE) as held:
+            timeout = deadline.cap(CONFIG["project_test_timeout"])  # after the self-check and the build, which take time
+            try:
+                proc = subprocess.run(project_docker_cmd(name, workspace, image, command),
+                                      capture_output=True, encoding="utf-8", errors="replace", timeout=timeout, check=False)
+            except subprocess.TimeoutExpired:
+                deadline.cleanup(held)  # the run is over: whether its time ran out is judged now, not after the stop
+                checks.stop_container(name)
+                return False, f"timeout after {timeout:g}s"
     except (SandboxError, ValueError) as exc:
         return False, str(exc)
     except OSError as exc:

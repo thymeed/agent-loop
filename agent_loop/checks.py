@@ -60,7 +60,8 @@ def _docker_cmd(name: str) -> list[str]:
     ]
 
 
-DOCKER_STOP_TIMEOUT = 30  # seconds for each docker command that stops a container
+DOCKER_STOP_TIMEOUT = 10  # seconds for each docker command that stops a container
+CONTAINER_STOP_RESERVE = 2 * DOCKER_STOP_TIMEOUT + 2  # docker kill, the 1 s pause, docker rm -f, 1 s to spare
 
 
 def stop_container(name: str) -> None:
@@ -88,14 +89,16 @@ def _execute(script: str) -> subprocess.CompletedProcess:
             capture_output=True, encoding="utf-8", errors="replace", timeout=deadline.cap(TEST_TIMEOUT), check=False,
         )
     name = f"agent-loop-{uuid.uuid4().hex[:12]}"
-    try:
-        return subprocess.run(
-            _docker_cmd(name), input=script,
-            capture_output=True, encoding="utf-8", errors="replace", timeout=deadline.cap(TEST_TIMEOUT), check=False,
-        )
-    except subprocess.TimeoutExpired:
-        stop_container(name)
-        raise
+    with deadline.reserve(CONTAINER_STOP_RESERVE) as held:
+        try:
+            return subprocess.run(
+                _docker_cmd(name), input=script,
+                capture_output=True, encoding="utf-8", errors="replace", timeout=deadline.cap(TEST_TIMEOUT), check=False,
+            )
+        except subprocess.TimeoutExpired:
+            deadline.cleanup(held)  # the run is over: whether its time ran out is judged now, not after the stop
+            stop_container(name)
+            raise
 
 
 # Runs INSIDE the container. It checks what the container really is, not what we asked for.
