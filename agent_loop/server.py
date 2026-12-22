@@ -4,6 +4,7 @@
 PolyStrata and how long to wait for it. A server that already answers is never touched, started or stopped.
 """
 import atexit
+import ctypes
 import os
 import signal
 import subprocess
@@ -132,11 +133,11 @@ _CREATE_SUSPENDED = 0x00000004  # Windows: the process starts with its first thr
 def launch(argv: list[str], log_path: Path, *, jobs=_JOBS):
     """Start `argv` in its own process group, its output appended to `log_path`. On Windows it starts
     suspended, is put in a job object (`proc.job`), which `stop_tree` terminates, and only then runs,
-    so everything it starts is in the job. On POSIX it needs `os.waitid` (see `_exit_code`) and refuses without it,
-    before it makes anything."""
-    if os.name != "nt" and not hasattr(os, "waitid"):
-        raise InfrastructureError("starting the escalation server needs os.waitid, which Python has on macOS from "
-                                  "3.13; use a newer Python, or start the server yourself")
+    so everything it starts is in the job. On POSIX it needs `waitid` (see `_waitid`): without `os.waitid` and without
+    the C library's on macOS it refuses, before it makes anything."""
+    if os.name != "nt" and not hasattr(os, "waitid") and _libc_waitid() is None:
+        raise InfrastructureError("starting the escalation server needs waitid, which this Python does not have here; "
+                                  "use a newer Python, or start the server yourself")
     log_path.parent.mkdir(parents=True, exist_ok=True)
     group = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | _CREATE_SUSPENDED} if os.name == "nt"
              else {"start_new_session": True})
@@ -169,6 +170,9 @@ _SIGKILL = getattr(signal, "SIGKILL", 9)  # Windows has no SIGKILL; only the POS
 EXIT_WAIT = 10.0  # seconds to wait for the whole tree to exit, so its GPU memory is free again
 PS_TIMEOUT = 10.0  # the longest one `ps` call may take
 STOP_BUDGET = 20.0  # the longest the whole of stop_tree may take, `ps` calls included
+# Part of the stop budget kept back from the wait for the tree, so that listed processes still running can be checked
+# and get SIGKILL.
+KILL_RESERVE = 5.0
 # What stopping a server this object started can cost at worst: the stop budget, the exit wait, the
 # last port check of that wait (1 s; it may start right at the wait's end) and a second to spare. Kept
 # back from the attempt's deadline from the launch until the stop is done, so the work in between is
@@ -188,7 +192,8 @@ def _ps_timeout() -> float:
 
 
 def _posix_group_table() -> dict[int, tuple[int, bool]] | None:
-    """Every process as {pid: (process group, is a zombie)}; None when it cannot be read."""
+    """Every process as {pid: (process group, is a zombie)}; None when it cannot be read or comes back empty, since
+    a real table holds at least this process."""
     table: dict[int, tuple[int, bool]] = {}
     try:
         if Path("/proc/self/stat").exists():
@@ -203,8 +208,9 @@ def _posix_group_table() -> dict[int, tuple[int, bool]] | None:
             timeout = _ps_timeout()
             if timeout <= 0:
                 return None
-            out = subprocess.run(["ps", "-A", "-o", "pid=,pgid=,stat="], capture_output=True, text=True,
-                                 errors="replace", timeout=timeout)
+            # one -o per column: POSIX lets ps read the rest of an -o argument after "=" as header text
+            out = subprocess.run(["ps", "-A", "-o", "pid=", "-o", "pgid=", "-o", "stat="], capture_output=True,
+                                 text=True, errors="replace", timeout=timeout)
             if out.returncode != 0:
                 return None
             for line in out.stdout.splitlines():
@@ -212,7 +218,7 @@ def _posix_group_table() -> dict[int, tuple[int, bool]] | None:
                 table[int(fields[0])] = (int(fields[1]), len(fields) > 2 and fields[2].startswith("Z"))
     except (OSError, subprocess.TimeoutExpired, ValueError, IndexError):
         return None
-    return table
+    return table or None
 
 
 def _group_alive(pgid: int) -> bool | None:
@@ -239,14 +245,52 @@ _WNOHANG = getattr(os, "WNOHANG", 1)
 _WNOWAIT = getattr(os, "WNOWAIT", 0x01000000)
 _CLD_KILLED = getattr(os, "CLD_KILLED", 2)
 _CLD_DUMPED = getattr(os, "CLD_DUMPED", 3)
+# Apple's values for the C library's `waitid`, used on macOS without `os.waitid`; WNOWAIT differs from Linux's
+_DARWIN_P_PID, _DARWIN_WNOHANG, _DARWIN_WEXITED, _DARWIN_WNOWAIT = 1, 0x1, 0x4, 0x20
+
+
+class _SigInfo(ctypes.Structure):
+    """The start of Apple's siginfo_t (104 bytes in all); the rest is room to spare."""
+    _fields_ = [("si_signo", ctypes.c_int), ("si_errno", ctypes.c_int), ("si_code", ctypes.c_int),
+                ("si_pid", ctypes.c_int), ("si_uid", ctypes.c_uint), ("si_status", ctypes.c_int),
+                ("rest", ctypes.c_byte * 256)]
+
+
+def _libc_waitid():
+    """The C library's `waitid` on macOS; None on another platform or when it cannot be found."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        call = ctypes.CDLL(None, use_errno=True).waitid
+    except (OSError, AttributeError):
+        return None
+    call.argtypes = [ctypes.c_int, ctypes.c_uint, ctypes.POINTER(_SigInfo), ctypes.c_int]
+    call.restype = ctypes.c_int
+    return call
+
+
+def _waitid(pid: int) -> tuple[int, int] | None:
+    """(si_code, si_status) of the exited child `pid`, None while it runs; it is not reaped. Raises OSError on an error,
+    ChildProcessError when `pid` is not our child. `os.waitid` is looked up at call time; Python has it on macOS only
+    from 3.13, so there the C library's is called without it."""
+    call = None if hasattr(os, "waitid") else _libc_waitid()
+    if call is None:  # with neither, `os.waitid` raises AttributeError
+        info = os.waitid(_P_PID, pid, _WEXITED | _WNOHANG | _WNOWAIT)
+        return None if info is None else (info.si_code, info.si_status)
+    info = _SigInfo()
+    if call(_DARWIN_P_PID, pid, ctypes.byref(info), _DARWIN_WEXITED | _DARWIN_WNOHANG | _DARWIN_WNOWAIT) != 0:
+        number = ctypes.get_errno()
+        raise OSError(number, os.strerror(number))
+    return None if info.si_pid == 0 else (info.si_code, info.si_status)
 
 
 def _exit_code(proc, posix: bool | None = None) -> int | None:
     """The exit code of `proc`, None while it runs. On POSIX this does not reap it: the unreaped launcher keeps
-    its PID and process group ID reserved, so a signal to the group cannot reach a stranger's group. `os.waitid` is
-    looked up at call time and answers for our own child only; `launch` refuses to start a server without it. When
-    it says the PID is not our child (someone else reaped the launcher), `poll()` records that in `proc.returncode`.
-    A missing `os.waitid` is an error here, not a reason to call `poll()`, which would reap the launcher."""
+    its PID and process group ID reserved, so a signal to the group cannot reach a stranger's group. `_waitid` answers
+    for our own child only; `launch` refuses to start a server without it. When it says the PID is not our child
+    (someone else reaped the launcher), `poll()` records that in `proc.returncode`. Any other error of it counts as
+    still running, warned about once per launcher. Neither that nor a missing `waitid` (an error here) is a reason to
+    call `poll()`, which would reap the launcher."""
     if posix is None:
         posix = os.name != "nt"
     if not posix:
@@ -254,12 +298,19 @@ def _exit_code(proc, posix: bool | None = None) -> int | None:
     if getattr(proc, "returncode", None) is not None:
         return proc.returncode
     try:
-        info = os.waitid(_P_PID, proc.pid, _WEXITED | _WNOHANG | _WNOWAIT)
-    except OSError:  # not our child (ChildProcessError): Popen's own answer
+        info = _waitid(proc.pid)
+    except ChildProcessError:  # not our child: Popen's own answer
         return proc.poll()
+    except OSError as exc:
+        if not getattr(proc, "exit_unreadable", False):
+            proc.exit_unreadable = True
+            _warn(f"cannot read whether the escalation server's launcher has exited ({exc}); it is treated as still "
+                  "running")
+        return None
     if info is None:
         return None
-    return -info.si_status if info.si_code in (_CLD_KILLED, _CLD_DUMPED) else info.si_status
+    code, status = info
+    return -status if code in (_CLD_KILLED, _CLD_DUMPED) else status
 
 
 def _posix_descendants(pid: int) -> dict[int, str | None] | None:
@@ -282,8 +333,8 @@ def _posix_descendants(pid: int) -> dict[int, str | None] | None:
             timeout = _ps_timeout()
             if timeout <= 0:
                 return None
-            out = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,lstart="], capture_output=True, text=True,
-                                 errors="replace", timeout=timeout)
+            out = subprocess.run(["ps", "-A", "-o", "pid=", "-o", "ppid=", "-o", "lstart="], capture_output=True,
+                                 text=True, errors="replace", timeout=timeout)
             if out.returncode != 0:
                 return None
             for line in out.stdout.splitlines():
@@ -291,6 +342,8 @@ def _posix_descendants(pid: int) -> dict[int, str | None] | None:
                 parents[int(child)] = int(parent)
                 started[int(child)] = when[0].strip() if when else None
     except (OSError, subprocess.TimeoutExpired, ValueError):
+        return None
+    if not parents:  # a real table holds at least this process
         return None
     found, todo = [], [pid]
     while todo:
@@ -392,11 +445,13 @@ def _stop_job(proc, exited: bool, jobs, sleep, clock, warn, stop_end) -> None:
     proc.job, proc.job_closed = None, True
 
 
-def _kill_group_and_reap(proc, sleep, clock, end) -> bool:
+def _kill_group_and_reap(proc, sleep, clock, end, then=None) -> bool:
     """SIGKILL to the launcher's group while the unreaped launcher still holds its ID, then reap the launcher,
-    waiting at most until `end` for it to exit. True once it is reaped: from then on the group ID may be a
-    stranger's."""
+    waiting at most until `end` for it to exit. `then`, when given, runs between the signal and the wait. True once
+    it is reaped: from then on the group ID may be a stranger's."""
     _signal_group(proc, _SIGKILL)
+    if then:
+        then()
     while proc.poll() is None and clock() < end:
         sleep(min(0.05, max(0.0, end - clock())))
     return proc.returncode is not None
@@ -412,27 +467,30 @@ def stop_tree(proc, *, jobs=_JOBS, group_alive=_group_alive,
     hold the GPU memory for a moment after the root is gone, and the next Ollama model must find it free.
     Each wait is bounded (EXIT_WAIT seconds for the tree to exit), and the whole stop by STOP_BUDGET.
 
-    A launcher that already exited may have left the server running, so the tree is stopped then too. On Windows the
-    job object of `launch` is terminated and waited for until it holds no running process; no remembered PID is
-    signalled. When there is no job or it cannot be terminated, that is warned about and only a still-running
-    launcher is stopped, with `taskkill /T`. On POSIX the launcher is not reaped before the stop is done, except
-    when the process table cannot be read (below): an exited, unreaped launcher still holds its PID and process group
-    ID, so the signals to the group cannot reach a stranger; it is reaped last. When the process table cannot be
-    read, an exited launcher cannot be told from a live member, so the group gets SIGKILL and the launcher is reaped
-    right after it, during the stop. That happens as soon as the loop that waits for the group finds the table
-    unreadable, or when the 10 s grace after SIGTERM ended without the launcher's exit being seen. The launcher is
-    checked again before every group signal: one that somebody else reaped gets no further group signal (its group ID
-    may be reused), only a warning, also when that happens during the stop, and then the group is not waited for after
-    the signals; if that is seen right after the descendants are listed, none of them is signalled either. The group
-    is stopped, and while the root is alive its descendants too, since a child that started its own session left the
-    group and, once the root is gone, loses its parent link. A listed descendant gets SIGTERM, and, if it is still
-    there after the wait, SIGKILL and up to 10 s more. It gets either signal only while its start time is the one
-    read when it was listed, so a reused PID is left alone; one whose start time could not be read gets SIGTERM but
-    no SIGKILL. The group gets SIGKILL once; only when the process table is lost after that SIGKILL it gets a second
-    one right before the launcher is reaped.
+    A launcher that already exited may have left the server running, so the tree is stopped then too. On Windows the job
+    object of `launch` is terminated and waited for until it holds no running process; no remembered PID is signalled.
+    When there is no job or it cannot be terminated, that is warned about and only a still-running launcher is stopped,
+    with `taskkill /T`. On POSIX the launcher is not reaped before the stop is done, except when the process table
+    cannot be read (below): an exited, unreaped launcher still holds its PID and process group ID, so the signals to the
+    group cannot reach a stranger; it is reaped last. When the process table cannot be read, an exited launcher cannot
+    be told from a live member, so the group gets SIGKILL and the launcher is reaped right after it, during the stop.
+    That happens as soon as the loop that waits for the group finds the table unreadable, or when the 10 s grace after
+    SIGTERM ended without the launcher's exit being seen; in that case the listed descendants get SIGKILL before the
+    wait for the launcher. The launcher is checked again before every group signal: one that somebody else reaped gets
+    no further group signal (its group ID may be reused), only a warning, also when that happens during the stop, and
+    then the group is not waited for after the signals; if that is seen right after the descendants are listed, none of
+    them is signalled either. The group is stopped, and while the root is alive its descendants too, since a child that
+    started its own session left the group and, once the root is gone, loses its parent link. A listed descendant gets
+    SIGTERM, and, if it is still there after the wait, SIGKILL and up to 10 s more. It gets either signal only while its
+    start time is the one read when it was listed, so a reused PID is left alone; one whose start time could not be read
+    gets SIGTERM but no SIGKILL. One that got no SIGKILL of its own because its start time could not be read, at the
+    listing or later, and still runs at the end, is warned about. The group gets SIGKILL once; only when the process
+    table is lost after that SIGKILL it gets a second one right before the launcher is reaped.
 
-    The whole stop takes at most STOP_BUDGET (20 s), `ps` calls included: every wait ends at the sooner of its own
-    end and the budget's end, each `ps` call is cut to the budget left, and none runs once it is spent."""
+    The whole stop takes at most STOP_BUDGET (20 s), `ps` calls included: every wait ends at the sooner of its own end
+    and the budget's end, each `ps` call is cut to the budget left, and none runs once it is spent. When no SIGKILL has
+    gone out by the end of the grace and processes were listed, the wait for the tree also ends KILL_RESERVE before the
+    budget does."""
     stop_end = clock() + STOP_BUDGET
     global _ps_until, _ps_clock
     old_ps_until, old_ps_clock = _ps_until, _ps_clock
@@ -467,14 +525,14 @@ def stop_tree(proc, *, jobs=_JOBS, group_alive=_group_alive,
                 warn(_ALREADY_REAPED)
             return True
 
-        def signal_group(sig, reap=False):
+        def signal_group(sig, reap=False, then=None):
             """`sig` to the group, only while its ID is still ours; True when it was sent. With `reap` (SIGKILL only)
-            the launcher is reaped right after it. Every group signal goes through here, so each one is preceded by a
-            fresh look."""
+            the launcher is reaped right after it, and `then` runs before the wait for its exit. Every group signal goes
+            through here, so each one is preceded by a fresh look."""
             if reaped_elsewhere():
                 return False
             if reap:
-                ours[0] = _kill_group_and_reap(proc, sleep, clock, min(clock() + 10, stop_end))
+                ours[0] = _kill_group_and_reap(proc, sleep, clock, min(clock() + 10, stop_end), then)
             else:
                 _signal_group(proc, sig)
             return True
@@ -491,7 +549,25 @@ def stop_tree(proc, *, jobs=_JOBS, group_alive=_group_alive,
             started = {}
         tree = list(started)
         # asked right before each signal to a single process: its PID may be reused at any moment of the stop
-        same = lambda p: started[p] is not None and start_time(p) == started[p]
+        unread = set()  # listed with a start time that some look could not read
+        reused = set()  # read with another start time once: not ours, whatever a later look says
+        sent_kill = set()
+
+        def same(p):
+            if started[p] is None:
+                return False
+            now = start_time(p)
+            if now is None:
+                unread.add(p)
+            elif now != started[p]:
+                reused.add(p)
+            return now == started[p]
+
+        def kill_same(pids):
+            for p in pids:
+                if same(p):
+                    kill(p, _SIGKILL)
+                    sent_kill.add(p)
 
         signal_group(signal.SIGTERM)
         for pid in tree:
@@ -500,20 +576,18 @@ def stop_tree(proc, *, jobs=_JOBS, group_alive=_group_alive,
         killed = sigkilled = False  # `killed`: SIGKILL came from `_kill_group_and_reap`; `sigkilled`: from either
         if not exited and not exit_wait(10):  # SIGTERM was not enough
             if group_alive(proc.pid) is None:
-                # The table cannot be read, so listing again cannot help: kill the group while its ID is still ours,
-                # then reap the launcher.
-                signal_group(_SIGKILL, reap=True)
+                # The table cannot be read: kill the group while its ID is still ours, then the listed processes, before
+                # the wait for the launcher can spend the budget, and reap it.
+                if not signal_group(_SIGKILL, reap=True, then=lambda: kill_same(tree)):
+                    kill_same(tree)  # no group signal: somebody else reaped the launcher
                 killed = sigkilled = True
             else:
                 sigkilled = True
                 signal_group(_SIGKILL)
-                # list again: a member that exited meanwhile may have its PID reused by now
-                again = posix_descendants(proc.pid)
-                for pid in tree:
-                    if again is not None and pid in again and same(pid):
-                        kill(pid, _SIGKILL)
+                # not listed again: a child in its own session loses its parent link once the launcher is gone
+                kill_same(tree)
                 exit_wait(10)
-        end = min(clock() + EXIT_WAIT, stop_end)
+        end = min(clock() + EXIT_WAIT, stop_end - KILL_RESERVE if tree and not sigkilled else stop_end)
         while True:
             alive = group_alive(proc.pid)
             if alive is None and not killed:
@@ -531,12 +605,15 @@ def stop_tree(proc, *, jobs=_JOBS, group_alive=_group_alive,
         reaped_elsewhere()  # warns also when no group signal is left to send
         # A second SIGKILL changes nothing. The first goes out also when the launcher exited: its group ID is still ours.
         stubborn = not sigkilled and group_left() and signal_group(_SIGKILL)
-        for pid in survivors:
-            if same(pid):  # again: the group check and the signal above take time
-                kill(pid, _SIGKILL)
+        kill_same(survivors)  # asks `same` again: the group check and the signal above take time
         end = min(clock() + 10, stop_end)
         while ((stubborn and group_left()) or any(pid_alive(p) for p in survivors)) and clock() < end:
             sleep(min(0.25, max(0.0, end - clock())))
+        unchecked = [p for p in tree
+                     if (started[p] is None or p in unread) and p not in reused | sent_kill and pid_alive(p)]
+        if unchecked:
+            warn(f"could not confirm that the processes {unchecked} still belong to the escalation server; they may "
+                 "still be running and got no SIGKILL of their own")
         proc.poll()  # reap the launcher now, after the group is done with
     finally:
         _ps_until, _ps_clock = old_ps_until, old_ps_clock

@@ -5,9 +5,13 @@ Run with pytest (`python -m pytest _smoke_test.py -q`) or directly
 """
 import atexit
 import contextlib
+import ctypes
+import errno
+import http.server
 import os
 import pathlib
 import shutil
+import socketserver
 import subprocess
 import sys
 import tempfile
@@ -79,6 +83,21 @@ BROKEN = """```python
 def is_palindrome(s):
     return True
 ```"""
+
+
+class _NoNameLookup:
+    """Bind without HTTPServer's getfqdn() name lookup: making the first HTTPServer took 35 s on a macOS machine."""
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
+class _HTTPServer(_NoNameLookup, http.server.HTTPServer):
+    pass
+
+
+class _ThreadingHTTPServer(_NoNameLookup, http.server.ThreadingHTTPServer):
+    pass
 
 
 class FakeLLM:
@@ -541,8 +560,9 @@ def test_escalation_to_a_non_ollama_model_unloads_ollama_before_the_call():
 
 @contextlib.contextmanager
 def _resetting_port():
-    """A port on 127.0.0.1 that accepts each connection and resets it at once: a real network error,
-    without the ~2 s a refused connection costs on Windows."""
+    """A port on 127.0.0.1 that resets each connection once the client has sent something: a real network error,
+    without the ~2 s a refused connection costs on Windows. Reset any earlier, setting a socket option could fail
+    in httpcore, which then leaves its socket unclosed (the likely cause of such a warning on macOS)."""
     import socket, struct, threading
 
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -559,6 +579,7 @@ def _resetting_port():
                 continue  # the short timeout lets the wait end on every OS
             except OSError:
                 return  # a real socket error; the timeout is caught above
+            conn.recv(65536)
             conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
             conn.close()
 
@@ -571,6 +592,23 @@ def _resetting_port():
         stop.set()
         thread.join(timeout=5)
         listener.close()
+
+
+def test_the_resetting_port_resets_only_after_the_client_has_sent_something():
+    import socket
+    with _resetting_port() as port, socket.create_connection(("127.0.0.1", port), timeout=0.3) as client:
+        try:
+            got = client.recv(1)
+        except OSError as exc:
+            got = exc
+        assert isinstance(got, socket.timeout), repr(got)  # nothing sent yet: still connected
+        client.settimeout(30)
+        client.sendall(b"x")
+        try:
+            got = client.recv(1)
+        except OSError as exc:
+            got = exc
+        assert isinstance(got, ConnectionError), repr(got)
 
 
 def _fake_ollama(loaded, seen):
@@ -599,7 +637,7 @@ def _fake_ollama(loaded, seen):
         def log_message(self, *args):
             pass
 
-    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    server = _HTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
     return server
 
@@ -739,7 +777,7 @@ class _FakeModelServer:
 
         self.up = False  # "down": it answers 503 and records nothing, so no test pays for a refused connection
         self._handler, self._threading, self._http = Handler, threading, http.server
-        self.httpd = http.server.HTTPServer(("127.0.0.1", self.port), Handler)
+        self.httpd = _HTTPServer(("127.0.0.1", self.port), Handler)
         threading.Thread(target=self.httpd.serve_forever, args=(0.05,), daemon=True).start()
 
     def start(self):
@@ -1251,7 +1289,7 @@ def _fake_ollama_ps(body):
         def log_message(self, *args):
             pass
 
-    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    server = _HTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
     return server, f"http://127.0.0.1:{server.server_port}"
 
@@ -2042,36 +2080,28 @@ def test_escalation_server_does_not_launch_onto_a_port_something_else_listens_on
     assert launched == [], launched
 
 
-def test_stop_tree_sends_sigkill_only_to_descendants_that_are_still_there_after_sigterm_timed_out():
+def test_stop_tree_after_sigterm_timed_out_lists_once_and_sends_sigkill_only_where_the_start_time_still_matches():
     from agent_loop import server as server_mod
-    sent, lists, now = [], [[11, 12], [11]], [0.0]  # 12 exited while we waited, its PID may be a stranger's by now
+    sent, listings, now = [], [], [0.0]  # from second 10 on, 12's start time differs: its PID is another process's then
 
     class Root:
         pid = 10
 
         def poll(self):
-            return None  # SIGTERM does not stop it: the wait runs out
+            return None  # the launcher never exits: every wait for it runs out
 
     def listing(pid):
-        found = lists.pop(0)
-        return None if found is None else dict.fromkeys(found, "1")
+        listings.append(now[0])
+        return {11: "1", 12: "1"}
     with mock.patch.object(server_mod, "_signal_group", lambda proc, sig: sent.append(("group", sig))):
         server_mod.stop_tree(Root(), posix=True, exit_code=lambda p, posix: p.poll(),
-                             posix_descendants=listing, kill=lambda p, sig: sent.append((p, sig)), start_time=lambda pid: "1",
+                             posix_descendants=listing, kill=lambda p, sig: sent.append((p, sig)),
+                             start_time=lambda pid: "2" if pid == 12 and now[0] >= 10 else "1",
                              pid_alive=lambda pid: False, group_alive=lambda pgid: False,
                              sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0])
     assert (11, server_mod._SIGKILL) in sent and (12, server_mod._SIGKILL) not in sent, sent
-    assert (12, server_mod.signal.SIGTERM) in sent, sent  # the first listing was used for SIGTERM
-
-    # the second listing fails: only the group gets SIGKILL, never the old list, and nothing raises
-    sent.clear(); lists[:] = [[11, 12], None]; now[0] = 0.0
-    with mock.patch.object(server_mod, "_signal_group", lambda proc, sig: sent.append(("group", sig))):
-        server_mod.stop_tree(Root(), posix=True, exit_code=lambda p, posix: p.poll(),
-                             posix_descendants=listing, kill=lambda p, sig: sent.append((p, sig)), start_time=lambda pid: "1",
-                             pid_alive=lambda pid: False, group_alive=lambda pgid: False,
-                             sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0])
-    assert ("group", server_mod._SIGKILL) in sent, sent
-    assert not [e for e in sent if e[0] != "group" and e[1] == server_mod._SIGKILL], sent
+    assert (12, server_mod.signal.SIGTERM) in sent, sent  # 12 got SIGTERM: its start time still matched then
+    assert listings == [0.0], listings  # listed once, at second 0
 
 
 def test_stop_tree_sends_sigkill_to_a_surviving_descendant_only_when_its_start_time_still_matches():
@@ -2102,6 +2132,186 @@ def test_stop_tree_sends_sigkill_to_a_surviving_descendant_only_when_its_start_t
             assert alive or not root_exits or now[0] < 1, (name, now)  # nothing left: no wait
             assert all(t >= 10 and not reaped for t, reaped in kills), (name, root_exits, kills)  # after the grace
             assert sent[0][0] == server_mod.signal.SIGTERM and proc.log == ["reap"], (name, sent, proc.log)
+
+
+def _stop_with_an_own_session_child(table_lost, at_listing="t", later="t", survives=False,
+                                    member=False, gone=False, lag=0.0, order=None, stolen=False):
+    """Run `stop_tree` on a launcher that ignores SIGTERM and has a child in its own session that ignores it too:
+    once SIGKILL ends the launcher, a new listing no longer finds the child. `table_lost`: the group table cannot be
+    read after the grace. `later` is the child's start time from the grace's end on; like the real one, no start time
+    is read once the stop budget is spent. `member`: the child is in the launcher's group, so the group is there while
+    it runs. `gone`: it has exited by the grace's end. `lag`: seconds until the launcher's exit shows after SIGKILL.
+    `stolen`: somebody else reaps the launcher right as the table is found unreadable. `order` gets each signal to the
+    group or the child, as ("group" or "child", signal).
+    Returns (signals to the child as (signal, second), child alive, warnings)."""
+    from agent_loop import server as server_mod
+    now, sent, warnings, alive = [0.0], [], [], [True]
+    proc = _KillableLauncher(False, "KILL", clock=lambda: now[0])
+    order = [] if order is None else order
+
+    def signal_group(p, sig):
+        order.append(("group", sig))
+        if not p.exited and sig == server_mod._SIGKILL:
+            p.exited, p.dies_at = True, now[0] + lag
+
+    def exit_shows(p):
+        return p.exited and now[0] >= p.dies_at
+
+    def group_alive(pgid):
+        if table_lost and now[0] >= 10 and proc.returncode is None:
+            if stolen:
+                proc.returncode = 0
+            return None
+        return not exit_shows(proc) or (member and alive[0])
+
+    def kill(pid, sig):
+        order.append(("child", sig))
+        sent.append((sig, now[0]))
+        alive[0] = alive[0] and (survives or sig != server_mod._SIGKILL)
+
+    def start_time(pid):
+        if server_mod._ps_clock() >= server_mod._ps_until:
+            return None
+        return later if now[0] >= 10 else at_listing
+    with mock.patch.object(server_mod, "_signal_group", signal_group):
+        server_mod.stop_tree(proc, posix=True, exit_code=lambda p, posix: 0 if exit_shows(p) else None,
+                             posix_descendants=lambda pid: {} if proc.exited else {20: at_listing},
+                             group_alive=group_alive, kill=kill,
+                             pid_alive=lambda pid: alive[0] and not (gone and now[0] >= 10),
+                             start_time=start_time, warn=warnings.append,
+                             sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0])
+    return sent, alive[0], warnings
+
+
+def test_stop_tree_kills_an_own_session_child_that_lost_its_parent_when_the_launcher_was_killed():
+    from agent_loop import server as server_mod
+    sent, alive, warnings = _stop_with_an_own_session_child(table_lost=False)
+    assert (server_mod._SIGKILL, 10.0) in sent and not alive and warnings == [], (sent, alive, warnings)
+
+
+def test_stop_tree_kills_an_own_session_child_when_the_group_table_cannot_be_read_after_the_grace():
+    from agent_loop import server as server_mod
+    sent, alive, warnings = _stop_with_an_own_session_child(table_lost=True)
+    assert (server_mod._SIGKILL, 10.0) in sent and not alive and warnings == [], (sent, alive, warnings)
+
+
+def test_stop_tree_sends_no_sigkill_to_a_reused_or_never_readable_pid_after_the_grace():
+    from agent_loop import server as server_mod
+    for table_lost in (False, True):
+        for name, at_listing, later in [("reused", "t", "u"), ("never readable", None, None),
+                                        ("readable only later", None, "t")]:
+            sent, alive, warnings = _stop_with_an_own_session_child(table_lost, at_listing, later)
+            assert [sig for sig, _ in sent] == [server_mod.signal.SIGTERM], (name, table_lost, sent)
+            assert len(warnings) == (name != "reused"), (name, table_lost, warnings)  # still running: warned about
+
+
+def test_stop_tree_warns_once_about_a_running_child_whose_start_time_cannot_be_read_any_more():
+    from agent_loop import server as server_mod
+    for table_lost in (False, True):
+        sent, alive, warnings = _stop_with_an_own_session_child(table_lost, later=None)
+        assert [sig for sig, _ in sent] == [server_mod.signal.SIGTERM] and alive, (table_lost, sent)
+        assert len(warnings) == 1 and "[20]" in warnings[0] and "SIGKILL" in warnings[0], (table_lost, warnings)
+        # one that was sent SIGKILL and is still there once the budget is spent is not reported as sent none
+        sent, alive, warnings = _stop_with_an_own_session_child(table_lost, survives=True)
+        assert (server_mod._SIGKILL, 10.0) in sent and alive and warnings == [], (table_lost, sent, warnings)
+
+
+def test_stop_tree_warns_that_a_group_member_still_running_got_no_sigkill_of_its_own():
+    for table_lost in (False, True):
+        sent, alive, warnings = _stop_with_an_own_session_child(table_lost, later=None, member=True, survives=True)
+        assert alive and len(warnings) == 1 and "of their own" in warnings[0], (table_lost, sent, warnings)
+
+
+def test_stop_tree_does_not_warn_about_a_listed_process_that_is_already_gone():
+    for table_lost in (False, True):
+        sent, _, warnings = _stop_with_an_own_session_child(table_lost, later=None, gone=True)
+        assert len(sent) == 1 and warnings == [], (table_lost, sent, warnings)
+
+
+def test_stop_tree_kills_an_own_session_child_after_the_group_and_before_a_slow_launcher_has_exited():
+    from agent_loop import server as server_mod
+    for table_lost in (False, True):
+        order = []
+        sent, alive, warnings = _stop_with_an_own_session_child(table_lost, lag=10.0, order=order)
+        assert (server_mod._SIGKILL, 10.0) in sent and not alive and warnings == [], (table_lost, sent, warnings)
+        kills = [who for who, sig in order if sig == server_mod._SIGKILL]
+        assert kills == ["group", "child"], (table_lost, order)
+
+
+def test_stop_tree_kills_an_own_session_child_at_once_when_the_launcher_was_reaped_elsewhere_after_the_grace():
+    from agent_loop import server as server_mod
+    order = []
+    sent, alive, warnings = _stop_with_an_own_session_child(table_lost=True, order=order, stolen=True)
+    assert (server_mod._SIGKILL, 10.0) in sent and not alive, (sent, warnings)
+    assert [who for who, sig in order if sig == server_mod._SIGKILL] == ["child"], order  # no group signal
+
+
+def _stop_after_the_launcher_exits_on_sigterm(exits_at, table_lost=False, ps_cost=0.0):
+    """Run `stop_tree` on a launcher that exits on SIGTERM at second `exits_at` and has a listed child in its own
+    session that ignores SIGTERM. Each start time or group check takes `ps_cost` seconds, cut to the stop budget left,
+    and reads nothing when cut. `table_lost`: the group table cannot be read once the launcher has exited.
+    Returns (signals to the group and the child as (who, signal, second), child alive, warnings, seconds)."""
+    from agent_loop import server as server_mod
+    now, sent, warnings, alive = [0.0], [], [], [True]
+
+    def ps_ran():
+        left = max(0.0, server_mod._ps_until - now[0])
+        now[0] += min(ps_cost, left)
+        return left > 0 and left >= ps_cost
+
+    def kill(pid, sig):
+        sent.append(("child", sig, now[0]))
+        alive[0] = alive[0] and sig != server_mod._SIGKILL
+    with mock.patch.object(server_mod, "_signal_group", lambda p, sig: sent.append(("group", sig, now[0]))):
+        server_mod.stop_tree(_UnreapedProc(), posix=True, exit_code=lambda p, posix: 0 if now[0] >= exits_at else None,
+                             posix_descendants=lambda pid: {20: "t"}, kill=kill, pid_alive=lambda pid: alive[0],
+                             group_alive=lambda pgid: None if not ps_ran() or (table_lost and now[0] >= exits_at)
+                             else now[0] < exits_at,
+                             start_time=lambda pid: "t" if ps_ran() else None, warn=warnings.append,
+                             sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0])
+    return sent, alive[0], warnings, now[0]
+
+
+def test_stop_tree_keeps_budget_back_to_kill_an_own_session_child_after_a_late_launcher_exit():
+    from agent_loop import server as server_mod
+    sent, alive, warnings, seconds = _stop_after_the_launcher_exits_on_sigterm(9.5, ps_cost=0.2)
+    kills = [(who, t) for who, sig, t in sent if sig == server_mod._SIGKILL]
+    assert [who for who, _ in kills] == ["child"] and kills[0][1] < server_mod.STOP_BUDGET, (sent, warnings)
+    assert not alive and warnings == [] and seconds <= server_mod.STOP_BUDGET, (alive, warnings, seconds)
+
+
+def test_stop_tree_gives_an_own_session_child_the_whole_exit_wait_after_an_early_launcher_exit():
+    from agent_loop import server as server_mod
+    sent, alive, warnings, _ = _stop_after_the_launcher_exits_on_sigterm(1.0, ps_cost=0.2)
+    kills = [t for _, sig, t in sent if sig == server_mod._SIGKILL]
+    assert len(kills) == 1 and 1.0 + server_mod.EXIT_WAIT <= kills[0] < 2.0 + server_mod.EXIT_WAIT, sent
+    assert not alive and warnings == [], (alive, warnings)
+
+
+def test_stop_tree_kills_an_own_session_child_only_after_the_wait_when_the_table_is_lost_after_an_early_exit():
+    from agent_loop import server as server_mod
+    sent, alive, warnings, _ = _stop_after_the_launcher_exits_on_sigterm(1.0, table_lost=True)
+    kills = [(who, t) for who, sig, t in sent if sig == server_mod._SIGKILL]
+    assert [who for who, _ in kills] == ["group", "child"], sent
+    assert kills[0][1] < 2.0 and kills[1][1] >= 1.0 + server_mod.EXIT_WAIT, sent  # the group at once, the child not
+    assert not alive and warnings == [], (alive, warnings)
+
+
+def test_stop_tree_keeps_no_budget_back_when_sigkill_has_gone_out_or_nothing_was_listed():
+    from agent_loop import server as server_mod
+    for name, exits_at, listed, group_kills in [("SIGKILL gone out", 10.5, {20: "t"}, 1),
+                                                ("nothing listed", 9.5, {}, 0)]:
+        now, sent, alive = [0.0], [], [True]
+
+        def kill(pid, sig):
+            alive[0] = alive[0] and sig != server_mod._SIGKILL
+        with mock.patch.object(server_mod, "_signal_group", lambda p, sig: sent.append(sig)):
+            server_mod.stop_tree(_UnreapedProc(), posix=True, posix_descendants=lambda pid: listed, kill=kill,
+                                 exit_code=lambda p, posix: 0 if now[0] >= exits_at else None,
+                                 group_alive=lambda pgid: now[0] < 17,  # a member outlasts the launcher
+                                 pid_alive=lambda pid: alive[0], start_time=lambda pid: "t",
+                                 sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0])
+        assert sent.count(server_mod._SIGKILL) == group_kills and 17 <= now[0] < 18, (name, sent, now)
 
 
 def test_stop_tree_waits_a_bounded_time_for_a_posix_descendant_after_sigkill():
@@ -2518,31 +2728,38 @@ def test_the_posix_start_time_is_read_from_proc_or_ps_and_is_none_when_unreadabl
             assert server_mod._posix_start_time(11) == expected, name
 
 
-_LAUNCH_ROWS = {
-    "posix without waitid is refused": ("posix", False, True),
-    "posix with waitid launches": ("posix", True, False),
-    "windows without waitid launches": ("nt", False, False),
+_LAUNCH_ROWS = {  # os.name, os.waitid there, sys.platform, C library waitid there, refused
+    "posix without waitid is refused": ("posix", False, "freebsd14", False, True),
+    "posix with waitid launches": ("posix", True, "linux", False, False),
+    "darwin with only the C library's launches": ("posix", False, "darwin", True, False),
+    "darwin without either is refused": ("posix", False, "darwin", False, True),
+    "windows without waitid launches": ("nt", False, "win32", False, False),
 }
 
 
-def _fake_launch_world(os_name, has_waitid, popen_calls):
+@contextlib.contextmanager
+def _fake_launch_world(os_name, has_waitid, platform, has_libc, popen_calls):
     from agent_loop import server as server_mod
     fake_os = SimpleNamespace(name=os_name)
     if has_waitid:
         fake_os.waitid = lambda *a: None
     popen = lambda *a, **k: popen_calls.append(a) or SimpleNamespace(pid=7)
     flags = {"CREATE_NEW_PROCESS_GROUP": 0x200}
-    return (mock.patch.object(server_mod, "os", fake_os), mock.patch.object(server_mod.subprocess, "Popen", popen),
-            mock.patch.multiple(server_mod.subprocess, create=True, **flags))
+    libc = (lambda *a: 0) if has_libc else None
+    found = (mock.patch.object(server_mod, "_libc_waitid", lambda: libc) if platform == "darwin"
+             else contextlib.nullcontext())  # elsewhere the real helper answers for the patched platform
+    with mock.patch.object(server_mod, "os", fake_os), mock.patch.object(server_mod.subprocess, "Popen", popen), \
+            mock.patch.multiple(server_mod.subprocess, create=True, **flags), \
+            mock.patch.object(server_mod, "sys", SimpleNamespace(platform=platform)), found:
+        yield
 
 
-def test_launch_without_os_waitid_is_refused_on_posix_before_anything_is_made_and_still_works_elsewhere():
+def test_launch_is_refused_on_posix_without_any_waitid_before_anything_is_made_and_works_elsewhere():
     from agent_loop import server as server_mod
     jobs = SimpleNamespace(create=lambda proc: object(), resume=lambda proc: True)
-    for number, (name, (os_name, has_waitid, refused)) in enumerate(_LAUNCH_ROWS.items()):
+    for number, (name, (*world, refused)) in enumerate(_LAUNCH_ROWS.items()):
         popen_calls, log_path = [], _SCRATCH / f"launch-row-{number}" / "server.log"
-        patches = _fake_launch_world(os_name, has_waitid, popen_calls)
-        with patches[0], patches[1], patches[2]:
+        with _fake_launch_world(*world, popen_calls):
             if refused:
                 try:
                     server_mod.launch(["x"], log_path, jobs=jobs)
@@ -2550,7 +2767,8 @@ def test_launch_without_os_waitid_is_refused_on_posix_before_anything_is_made_an
                     message = str(exc)
                 else:
                     raise AssertionError(f"{name}: no refusal")
-                assert "os.waitid" in message and "3.13" in message and str(_REPO) not in message, (name, message)
+                assert "needs waitid" in message and "3.13" not in message, (name, message)
+                assert str(_REPO) not in message, (name, message)
                 assert popen_calls == [] and not log_path.parent.exists(), (name, popen_calls)
             else:
                 server_mod.launch(["x"], log_path, jobs=jobs)
@@ -2565,13 +2783,12 @@ def test_ensure_up_passes_the_waitid_refusal_on_unchanged_and_uses_a_server_that
         popen_calls, hooks = [], []
         server = server_mod.EscalationServer(answers=lambda url: answering, port_open=lambda url: False,
                                              register=hooks.append, log_path=_SCRATCH / "ensure-up" / "server.log")
-        patches = _fake_launch_world("posix", False, popen_calls)
-        with patches[0], patches[1], patches[2]:
+        with _fake_launch_world("posix", False, "freebsd14", False, popen_calls):
             if refused:
                 try:
                     server.ensure_up(spec, settings)
                 except server_mod.InfrastructureError as exc:
-                    assert "os.waitid" in str(exc) and "could not start" not in str(exc), (name, str(exc))
+                    assert "needs waitid" in str(exc) and "could not start" not in str(exc), (name, str(exc))
                 else:
                     raise AssertionError(f"{name}: no refusal")
             else:
@@ -2581,14 +2798,148 @@ def test_ensure_up_passes_the_waitid_refusal_on_unchanged_and_uses_a_server_that
 
 def test_exit_code_without_os_waitid_does_not_fall_back_to_poll_which_would_reap_the_launcher():
     from agent_loop import server as server_mod
-    polls = []
-    proc = SimpleNamespace(pid=4321, returncode=None, poll=lambda: polls.append(1))
-    with mock.patch.object(server_mod, "os", SimpleNamespace(name="posix")):
-        try:
-            server_mod._exit_code(proc, True)
-        except AttributeError:
-            pass
-    assert polls == [], polls
+    for platform in ("linux", "darwin"):
+        polls = []
+        proc = SimpleNamespace(pid=4321, returncode=None, poll=lambda: polls.append(1))
+        with mock.patch.object(server_mod, "os", SimpleNamespace(name="posix")), \
+                mock.patch.object(server_mod, "sys", SimpleNamespace(platform=platform)), \
+                mock.patch.object(server_mod, "_libc_waitid", lambda: None):
+            try:
+                server_mod._exit_code(proc, True)
+            except AttributeError:
+                pass
+            else:
+                raise AssertionError(f"{platform}: no error")
+        assert polls == [], (platform, polls)
+
+
+def _exit_code_through_a_fake_c_waitid(fill, number=0, asks=1):
+    """`_exit_code` on a fake darwin without `os.waitid`. The fake C function writes `fill` into the struct, or fails
+    with errno `number`. Returns (answers, calls as (idtype, pid, options), polls, warnings)."""
+    from agent_loop import server as server_mod
+    calls, polls, warnings = [], [], []
+
+    def c_waitid(idtype, pid, info, options):
+        calls.append((idtype, pid, options))
+        assert info._obj.si_pid == 0 and info._obj.si_code == 0, "the struct was not fresh"
+        if number:
+            ctypes.set_errno(number)
+            return -1
+        for field, value in fill.items():
+            setattr(info._obj, field, value)
+        return 0
+
+    proc = SimpleNamespace(pid=4321, returncode=None, poll=lambda: polls.append(1) or "poll")
+    with mock.patch.object(server_mod, "os", SimpleNamespace(name="posix", strerror=os.strerror)), \
+            mock.patch.object(server_mod, "_libc_waitid", lambda: c_waitid), \
+            mock.patch.object(server_mod, "_warn", warnings.append):
+        got = [server_mod._exit_code(proc, True) for _ in range(asks)]
+    return got, calls, polls, warnings
+
+
+def test_exit_code_through_the_c_waitid_reads_the_status_with_apples_constants_and_without_reaping():
+    rows = {
+        "running": ({}, None),
+        "exit 0": ({"si_pid": 4321, "si_code": 1, "si_status": 0}, 0),
+        "exit 3": ({"si_pid": 4321, "si_code": 1, "si_status": 3}, 3),
+        "exit 255": ({"si_pid": 4321, "si_code": 1, "si_status": 255}, 255),
+        "SIGKILL": ({"si_pid": 4321, "si_code": 2, "si_status": 9}, -9),
+        "core dump": ({"si_pid": 4321, "si_code": 3, "si_status": 11}, -11),
+    }
+    for name, (fill, want) in rows.items():
+        got, calls, polls, warnings = _exit_code_through_a_fake_c_waitid(fill, asks=2)
+        assert got == [want, want], (name, got)
+        assert calls == [(1, 4321, 0x4 | 0x1 | 0x20)] * 2, (name, calls)  # P_PID; WEXITED, WNOHANG, WNOWAIT
+        assert polls == [] and warnings == [], (name, polls, warnings)
+
+
+def test_the_c_waitid_struct_has_apples_field_offsets_and_is_not_smaller():
+    from agent_loop import server as server_mod
+    info = server_mod._SigInfo
+    assert [getattr(info, f).offset for f in ("si_code", "si_pid", "si_uid", "si_status")] == [8, 12, 16, 20]
+    assert ctypes.sizeof(info) >= 104, ctypes.sizeof(info)
+
+
+def test_exit_code_through_the_c_waitid_asks_poll_only_when_the_launcher_is_not_our_child():
+    got, _, polls, warnings = _exit_code_through_a_fake_c_waitid({}, number=errno.ECHILD)
+    assert got == ["poll"] and polls == [1] and warnings == [], (got, polls, warnings)
+    got, calls, polls, warnings = _exit_code_through_a_fake_c_waitid({}, number=errno.EPERM, asks=3)
+    assert got == [None] * 3 and len(calls) == 3 and polls == [], (got, calls, polls)
+    assert len(warnings) == 1 and os.strerror(errno.EPERM) in warnings[0], warnings
+    assert "still running" in warnings[0], warnings
+
+
+def test_exit_code_takes_another_os_waitid_error_as_still_running_without_poll_and_warns_once_per_launcher():
+    from agent_loop import server as server_mod
+    polls, warnings = [], []
+
+    def waitid(*args):
+        raise PermissionError(errno.EPERM, "denied here")
+
+    procs = [SimpleNamespace(pid=n, returncode=None, poll=lambda: polls.append(1)) for n in (1, 2)]
+    with mock.patch.object(server_mod, "os", SimpleNamespace(name="posix", waitid=waitid)), \
+            mock.patch.object(server_mod, "_warn", warnings.append):
+        assert [server_mod._exit_code(p, True) for p in procs * 3] == [None] * 6
+    assert polls == [] and len(warnings) == 2 and "denied here" in warnings[0], (polls, warnings)
+
+
+def test_exit_code_uses_os_waitid_and_not_the_c_librarys_when_python_has_it():
+    from agent_loop import server as server_mod
+    c_calls = []
+    fake_os = SimpleNamespace(name="posix", waitid=lambda *a: SimpleNamespace(si_code=1, si_status=3))
+    with mock.patch.object(server_mod, "os", fake_os), \
+            mock.patch.object(server_mod, "_libc_waitid", lambda: lambda *a: c_calls.append(a) or 0):
+        assert server_mod._exit_code(SimpleNamespace(pid=4321, returncode=None), True) == 3
+    assert c_calls == [], c_calls
+
+
+def test_the_c_waitid_is_looked_up_only_on_darwin_and_is_none_when_it_is_missing():
+    from agent_loop import server as server_mod
+    loads = []
+    found = SimpleNamespace()
+    rows = {"linux": ("linux", SimpleNamespace(waitid=found), None),
+            "darwin": ("darwin", SimpleNamespace(waitid=found), found),
+            "no symbol": ("darwin", SimpleNamespace(), None),
+            "no library": ("darwin", OSError("none"), None)}
+    for name, (platform, library, want) in rows.items():
+        def load(path, _library=library, **kwargs):
+            loads.append((path, kwargs))
+            if isinstance(_library, Exception):
+                raise _library
+            return _library
+
+        with mock.patch.object(server_mod, "sys", SimpleNamespace(platform=platform)), \
+                mock.patch.object(ctypes, "CDLL", load):
+            assert server_mod._libc_waitid() is want, name
+    assert loads == [(None, {"use_errno": True})] * 3, loads
+    assert found.restype is ctypes.c_int and len(found.argtypes) == 4, found
+
+
+def test_stop_tree_still_kills_the_group_and_reaps_last_when_the_launchers_exit_can_never_be_read():
+    from agent_loop import server as server_mod
+    now, events, warnings = [0.0], [], []
+
+    class Proc:
+        pid = 10
+        returncode = None
+
+        def poll(self):
+            events.append(("reap", now[0]))
+            self.returncode = -9
+            return self.returncode
+
+    def waitid(*args):
+        raise PermissionError(errno.EPERM, "denied here")
+
+    with mock.patch.object(server_mod, "os", SimpleNamespace(name="posix", waitid=waitid)), \
+            mock.patch.object(server_mod, "_signal_group", lambda proc, sig: events.append((sig, now[0]))), \
+            mock.patch.object(server_mod, "_warn", warnings.append):
+        server_mod.stop_tree(Proc(), posix=True, posix_descendants=lambda pid: {}, warn=warnings.append,
+                             group_alive=lambda pgid: all(sig != server_mod._SIGKILL for sig, _ in events),
+                             sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0])
+    assert [e for e, _ in events] == [server_mod.signal.SIGTERM, server_mod._SIGKILL, "reap"], events
+    assert events[1][1] >= 10 and now[0] <= server_mod.STOP_BUDGET + 0.01, (events, now)
+    assert len(warnings) == 1 and "denied here" in warnings[0], warnings
 
 
 def test_escalation_server_sends_no_http_request_after_the_stop_when_nothing_listens():
@@ -2606,7 +2957,6 @@ _POSIX_TABLE_ROWS = {
     "chain": ("1 0\n100 1\n200 100\n300 200\n400 1\n", 100, [200, 300]),
     "siblings": ("1 0\n100 1\n200 100\n300 100\n400 1\n", 100, [200, 300]),
     "unrelated": ("1 0\n100 1\n400 1\n500 400\n", 100, []),
-    "empty": ("", 100, []),
 }
 
 
@@ -2632,7 +2982,7 @@ def test_the_posix_descendant_walk_reads_each_start_time_with_the_parent_link():
     patch_path, _ = _fake_ps("")
 
     def run(argv, **kwargs):
-        assert argv == ["ps", "-A", "-o", "pid=,ppid=,lstart="], argv
+        assert argv == ["ps", "-A", "-o", "pid=", "-o", "ppid=", "-o", "lstart="], argv
         return subprocess.CompletedProcess(argv, 0, stdout=f"  100     1 {when}    \n  200   100 {when}    \n  300   200\n",
                                            stderr="")
     with patch_path, mock.patch.object(server_mod.subprocess, "run", run):
@@ -2647,6 +2997,39 @@ def test_the_posix_descendant_walk_reads_each_start_time_with_the_parent_link():
         with mock.patch.object(server_mod, "Path", lambda *p: root.joinpath(*(part.lstrip("/") for part in p))):
             assert server_mod._posix_descendants(10) == {11: "22", 12: None}
             assert server_mod._posix_start_time(11) == "22"  # the same field as the later check reads
+
+
+def test_the_process_table_is_read_from_a_ps_that_takes_the_rest_of_a_column_argument_as_its_header():
+    """POSIX lets everything after the first "=" in one `-o` argument be that column's header text."""
+    from agent_loop import server as server_mod
+    when = "Mon Jan  5 10:00:00 2026"
+    rows = [{"pid": "1", "ppid": "0", "pgid": "1", "stat": "Ss", "lstart": when},
+            {"pid": "100", "ppid": "1", "pgid": "100", "stat": "Z", "lstart": when},
+            {"pid": "200", "ppid": "100", "pgid": "100", "stat": "S", "lstart": when}]
+    patch_path, _ = _fake_ps("")
+
+    def run(argv, **kwargs):
+        assert argv[:2] == ["ps", "-A"], argv  # without -A, ps lists only some of the processes
+        values = [value for flag, value in zip(argv, argv[1:]) if flag == "-o"]
+        assert values and all("=" in value for value in values), argv  # without "=", ps prints a header line
+        columns = [value.partition("=")[0] for value in values]
+        if any(name not in rows[0] for name in columns):
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="unknown column")
+        out = "".join(" ".join(row[name] for name in columns) + "\n" for row in rows)
+        return subprocess.CompletedProcess(argv, 0, stdout=out, stderr="")
+    with patch_path, mock.patch.object(server_mod.subprocess, "run", run):
+        read = server_mod._posix_group_table(), server_mod._posix_descendants(100)
+    assert read == ({1: (1, False), 100: (100, True), 200: (100, False)}, {200: when}), read
+
+
+def test_a_ps_that_prints_nothing_gives_an_unreadable_process_table_not_an_empty_one():
+    """An empty table would say that the whole group is gone and that the launcher started nothing; a real one holds
+    at least this process."""
+    from agent_loop import server as server_mod
+    patch_path, patch_run = _fake_ps("")
+    with patch_path, patch_run:
+        read = server_mod._posix_group_table(), server_mod._posix_descendants(100)
+    assert read == (None, None), read
 
 
 def test_the_group_check_ignores_a_zombie_leader_and_counts_a_live_member():
@@ -3037,21 +3420,57 @@ def test_exit_code_reads_the_launcher_status_without_reaping_it():
             assert args[2] & server_mod._WNOWAIT, f"{name}: fake waitid was not called with WNOWAIT"
 
 
+def _wait_for_exit_code(proc):
+    """What `_exit_code` says once `proc` has exited, asked for 30 s at most; None if it never says."""
+    from agent_loop import server as server_mod
+    end = time.monotonic() + 30
+    while (code := server_mod._exit_code(proc)) is None and time.monotonic() < end:
+        time.sleep(0.05)
+    return code
+
+
 def test_the_real_posix_launcher_that_exits_leaving_a_child_is_stopped_and_reaped_after():
-    if os.name == "nt" or not hasattr(os, "waitid"):
+    if os.name == "nt":
         return
     from agent_loop import server as server_mod
     code = ("import subprocess, sys\n"
             "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
             "print(c.pid, flush=True)\n")  # the launcher exits; the child stays in its process group
     proc = server_mod.launch([sys.executable, "-c", code], _SCRATCH / "real-posix-leftover.log")
-    os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT)  # no time bound; the launcher exits at once
-    assert proc.returncode is None and server_mod._exit_code(proc) == 0, proc.returncode  # exited, not reaped
-    child = int((_SCRATCH / "real-posix-leftover.log").read_text().split()[-1])
-    assert server_mod._pid_alive(child)
-    server_mod.stop_tree(proc)
-    assert proc.returncode == 0, proc.returncode  # reaped after the stop
-    assert not server_mod._pid_alive(child) and not server_mod._group_alive(proc.pid)
+    try:
+        assert _wait_for_exit_code(proc) == 0 and proc.returncode is None, proc.returncode  # exited, not reaped
+        child = int((_SCRATCH / "real-posix-leftover.log").read_text().split()[-1])
+        assert server_mod._pid_alive(child)
+        server_mod.stop_tree(proc)
+        assert proc.returncode == 0, proc.returncode  # reaped after the stop
+        assert not server_mod._group_alive(proc.pid)
+        end = time.monotonic() + 30  # the killed child is a zombie until the system's init reaps it
+        while server_mod._pid_alive(child) and time.monotonic() < end:
+            time.sleep(0.05)
+        assert not server_mod._pid_alive(child)
+    finally:
+        if proc.returncode is None:
+            server_mod.stop_tree(proc)
+
+
+def test_exit_code_reads_a_real_childs_exit_and_signal_twice_without_reaping_it():
+    if os.name == "nt":
+        return
+    import signal
+    from agent_loop import server as server_mod
+    rows = {"exit 3": ("raise SystemExit(3)", None, 3), "exit 255": ("raise SystemExit(255)", None, 255),
+            "SIGKILL": ("import time; time.sleep(60)", signal.SIGKILL, -9)}
+    for name, (code, sig, want) in rows.items():
+        proc = server_mod.launch([sys.executable, "-c", code], _SCRATCH / "real-exit-code.log")
+        try:
+            if sig:
+                proc.send_signal(sig)
+            got = [_wait_for_exit_code(proc), server_mod._exit_code(proc)]
+            assert got == [want, want] and proc.returncode is None, (name, got, proc.returncode)
+            assert proc.wait(timeout=30) == want, (name, proc.returncode)
+        finally:
+            proc.kill()
+            proc.wait(timeout=30)
 
 
 def test_the_real_windows_job_stops_the_child_an_exited_launcher_left():
@@ -6019,6 +6438,39 @@ def test_dashboard_listens_on_loopback_only_and_nobody_else_can_take_the_port():
             pass
         else:
             raise AssertionError("a second program must not be able to bind the same port")
+        if os.name == "nt":  # no bind on this account shows the difference, so ask the socket
+            import socket
+            assert c.server.socket.getsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE)
+
+
+def _no_name_lookup_allowed():
+    import socket
+    boom = mock.Mock(side_effect=AssertionError("a host name was looked up"))
+    return mock.patch.multiple(socket, getfqdn=boom, gethostbyaddr=boom, gethostbyname=boom, gethostbyname_ex=boom,
+                               getnameinfo=boom, getaddrinfo=boom)
+
+
+def test_dashboard_is_made_without_looking_up_a_host_name():
+    import pathlib, tempfile
+    from agent_loop import dashboard
+    with _no_name_lookup_allowed():
+        server = dashboard.Dashboard(pathlib.Path(tempfile.mkdtemp()), port=0)
+    try:
+        assert server.server_port == server.socket.getsockname()[1] != 0, server.server_port
+        assert server.server_name == "127.0.0.1", server.server_name
+    finally:
+        server.server_close()
+
+
+def test_no_test_server_asks_for_a_host_name():
+    import re
+    with _no_name_lookup_allowed():
+        for make in (_HTTPServer, _ThreadingHTTPServer):
+            server = make(("127.0.0.1", 0), http.server.BaseHTTPRequestHandler)
+            server.server_close()
+            assert (server.server_name, server.server_port) == server.server_address and server.server_port
+    plain = re.findall(r"\b(?:Threading)?HTTPServer\(", pathlib.Path(__file__).read_text(encoding="utf-8"))
+    assert not plain, f"make test servers with _HTTPServer or _ThreadingHTTPServer, found {plain}"
 
 
 def test_dashboard_needs_the_token_the_right_host_and_only_allows_get():
@@ -8449,7 +8901,7 @@ def test_openai_client_does_not_retry_on_its_own():
 
         def log_message(self, *args):
             pass
-    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    httpd = _ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=httpd.serve_forever, args=(0.05,), daemon=True).start()
     try:
         llm = config.make_llm(f"openai:m@http://127.0.0.1:{httpd.server_address[1]}/v1")
@@ -8733,7 +9185,7 @@ def test_deadline_far_away_still_lets_a_request_through():
         def log_message(self, fmt, *args):
             pass
 
-    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    server = _HTTPServer(("127.0.0.1", 0), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     bodies, passed = [], []
