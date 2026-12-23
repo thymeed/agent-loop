@@ -4155,6 +4155,242 @@ def test_apply_blocks_rejects_symlink_escape():
     assert not (outside / "pwn.py").exists()
 
 
+def _fenced(label, *lines):
+    return NL.join(["`" * 3 + label, *lines, "`" * 3])
+
+
+_CALC = "def add(a, b):\n    return a - b\n\n\ndef sub(a, b):\n    return a - b\n"
+_BOTH = ("def add(a, b):", "    return a + b", "def sub(a, b):", "    return a - b")
+
+
+def test_apply_blocks_places_an_unlabelled_python_block_only_when_its_file_is_certain():
+    import pathlib, tempfile
+    root = pathlib.Path(tempfile.mkdtemp())
+    block = _fenced("python", *_BOTH)
+    calc = {"calc.py": _CALC}
+    reexport = {"compare.py": "def compare(a, b):\n    return 0\n",
+                "pkg/__init__.py": "from .compare import compare\n"}
+    module_block = _fenced("python", "def compare(a, b):", "    return 1")
+    init_block = _fenced("py", "from .compare import compare", "__all__ = ['compare']")
+    deep = _fenced("python", *_BOTH, "x = " + "(" * 10_000 + ")" * 10_000)
+    long_chain = _fenced("python", *_BOTH, "x = 1" + "+1" * 40_000)
+    two = {"a.py": "def add(a, b):\n    return 0\n", "s.py": "def sub(a, b):\n    return 0\n"}
+    good = _fenced("python", "def add(a, b):", "    return 1") + NL
+    cut = NL.join(["def sub(a, b):", "    return 1"])
+    tick, wave = "`" * 3, "~" * 3
+    # name: (original files, reply, files written)
+    placed = {
+        "one block": (calc, block, ["calc.py"]),
+        "labels in any case": (reexport, _fenced("Python", "def compare(a, b):", "    return 1")
+                               + NL + _fenced("PY", "from x import compare"), ["compare.py", "pkg/__init__.py"]),
+        "module and its __init__": (reexport, module_block + NL + init_block, ["compare.py", "pkg/__init__.py"]),
+        "odd escape": (calc, _fenced("python", *_BOTH, 'x = "\\d"'), ["calc.py"]),
+        "odd escape in the original": ({"calc.py": _CALC + '"\\d"\n'}, block, ["calc.py"]),
+        "async and class": ({"a.py": "async def f():\n    pass\n\n\nclass C:\n    pass\n"},
+                            _fenced("python", "async def f():", "    pass", "class C:", "    x = 1"), ["a.py"]),
+        "import alias": ({"a.py": "import os as system\n"}, _fenced("python", "import sys as system"), ["a.py"]),
+        "opener in a docstring": (two, _fenced("python", "def add(a, b):", '    """', "    " + tick + "python",
+                                               '    """') + NL + "Done.", ["a.py"]),
+    }
+    def py(*lines):
+        return _fenced("python", *lines)
+
+    def mod(*top):  # m.py: the given top-level lines, then one function
+        return {"m.py": NL.join([*top, "def f():", "    pass", ""])}
+
+    f = ("def f():", "    return 1")
+    deep_target = "(" * 200 + "A" + ",)" * 200 + " = x"  # the most open brackets ast.parse takes
+    consts = {"k.py": "A = 1\nB = 2\n"}
+    os_init = {"pkg/__init__.py": "import os\n"}
+    all_init = {"pkg/__init__.py": "from .c import f\n__all__ = ['f']\n"}
+    with_os = {"compare.py": "def compare(a, b):\n    return 0\n", **os_init}
+    placed.update({
+        "constant with another value": (mod("LIMIT = 3"), py("LIMIT = 4", *f), ["m.py"]),
+        "annotated constant kept": (mod("LIMIT: int = 3"), py("LIMIT = 4", *f), ["m.py"]),
+        "attribute and subscript targets": (mod("import os", "os.x = 1", "os.environ['y'] = '2'"),
+                                            py("import os", *f), ["m.py"]),
+        "bare annotation in the original": (mod("X: int"), py(*f), ["m.py"]),
+        "constant under if": (mod("if 1:", "    X = 1"), py(*f), ["m.py"]),
+        "type alias kept": (mod("type X = int"), py("type X = str", *f), ["m.py"]),
+        "comprehension in a subscript target": (mod("d = {}", "d[[k for k in 'a'][0]] = 1"), py("d = {}", *f),
+                                                ["m.py"]),
+        "deep tuple target kept": (mod(deep_target), py("A = 1", *f), ["m.py"]),
+        "constants only": (consts, py("A = 3", "B = 4"), ["k.py"]),
+        "imports only": (os_init, py("import os"), ["pkg/__init__.py"]),
+        "function file beside an imports-only one": (with_os, py("import os", "def compare(a, b):", "    return 1"),
+                                                     ["compare.py"]),
+    })
+    none = "no file blocks found"
+    # name: (original files, reply, start of the error)
+    refused = {
+        "syntax error": (calc, _fenced("python", *_BOTH, "def ("), none),
+        "null byte": (calc, _fenced("python", *_BOTH, "x = 1\0"), none),
+        "lone surrogate": (calc, _fenced("python", *_BOTH, "x = '\ud800'"), none),
+        "deep nesting": (calc, deep, none),
+        "long operator chain": (calc, long_chain, None),
+        "one of two functions": (calc, _fenced("python", "def add(a, b):", "    return 0"), none),
+        "matches two files": ({"calc.py": _CALC, "other.py": _CALC}, block, none),
+        "two blocks for one file": (calc, block + NL + block, none),
+        "one good one bad": (calc, block + NL + _fenced("python", "def nothing():", "    pass"), none),
+        "import instead of def": (calc, _fenced("python", "from x import add, sub"), none),
+        "class instead of def": (calc, _fenced("python", "class add: pass", "class sub: pass"), none),
+        "def instead of import": (reexport, _fenced("python", "def other(): pass", "compare = 1"), none),
+        "empty original": ({"empty.py": ""}, block, none),
+        "async function missing": ({"a.py": "async def f():\n    pass\n\n\ndef g():\n    pass\n"},
+                                   _fenced("python", "def g():", "    pass"), none),
+        "unparsable original": ({"calc.py": _CALC + "def (\n"}, block, none),
+        "oversize original": ({"calc.py": _CALC + "#" * workspace.MAX_FILE_BYTES + "\n"}, block, none),
+        "not a .py file": ({"calc.txt": _CALC}, block, none),
+        "only text": (calc, "I fixed add().", none),
+        "unlabelled other language": (calc, _fenced("text", *_BOTH), none),
+        "python never closed": (two, good + tick + "python" + NL + cut, none),
+        "path never closed": (two, good + tick + "s.py" + NL + cut, none),
+        "closing line has a word": (two, good + tick + "python" + NL + cut + NL + tick + " end", none),
+        "label and a title": (two, good + _fenced("python s.py", cut), none),
+        "indented fence": (two, good + NL.join(["  " + tick + "python", cut, "  " + tick]), none),
+        "four backticks": (two, good + "`" + tick + "python" + NL + cut, none),
+        "tilde fence": (two, good + wave + "python" + NL + cut, none),
+        "cut after the opener": (two, good + tick + "python", none),
+        "CRLF cut-off": (two, good + chr(13) + NL + tick + "python" + chr(13) + NL + cut, none),
+        "backtick in the title": (two, good + tick + "python `s.py`" + NL + cut, none),
+        "swallowed by another block": (two, good + tick + "bash" + NL + "ls" + NL + _fenced("python", cut), none),
+        "bare fence left open": (two, good + tick, none),
+        "mid-line opener": (two, good + "Now s.py: " + tick + "python" + NL + cut, none),
+        "list marker": (two, good + "- " + tick + "python" + NL + cut, none),
+        "quote marker": (two, good + "> " + tick + "python" + NL + cut, none),
+        "bare fence, code cut off": (two, good + tick + NL + cut, none),
+        "bare fence after Done": (two, good + "Done. " + tick, none),
+        "mid-line tildes": (two, good + "see " + wave, none),
+        "complete bash block": (two, good + _fenced("bash", "pytest"), none),
+        "constant dropped": (mod("LIMIT = 3"), py(*f), none),
+        "annotated constant dropped": (mod("LIMIT: int = 3"), py(*f), none),
+        "bare annotation in the block": (mod("X = 1"), py("X: int", *f), none),
+        "tuple target dropped": (mod("A, B = 1, 2"), py("A = 1", *f), none),
+        "list target dropped": (mod("[A, B] = 1, 2"), py("A = 1", *f), none),
+        "starred target dropped": (mod("A, *B = 1, 2"), py("A = 1", *f), none),
+        "chained target dropped": (mod("A = B = 1"), py("A = 1", *f), none),
+        "new module against an imports-only file": (os_init, py("import os", *f), none),
+        "import and __all__ file given a function": (all_init, py("from .c import f", "__all__ = ['f']", *f), none),
+        "imports-only file given a class": (os_init, py("import os", "class C:", "    pass"), none),
+        "empty original, block without code": ({"empty.py": ""}, py("x = 1"), none),
+        "type alias dropped": (mod("type X = int"), py(*f), none),
+        "nested target dropped": (mod("(A, [B, (C, *D)]) = x"), py("A = B = C = 1", *f), none),
+        "deep tuple target dropped": (mod(deep_target), py(*f), none),
+    }
+    for number, (name, (files, reply, expected)) in enumerate({**placed, **refused}.items()):
+        orig = _project(root / str(number) / "orig", files)
+        ws = root / str(number) / "ws"
+        workspace.copy_project(orig, ws, max_bytes=1_000_000)
+        result = workspace.apply_blocks(ws, reply, original=orig)
+        if name in placed:
+            assert sorted(result.written) == expected and not result.errors, (name, result)
+            continue
+        assert not result.written and len(result.errors) == 1, (name, result)
+        assert expected is None or result.errors[0].startswith(expected), (name, result)
+        for file, text in files.items():
+            assert (ws / file).read_bytes() == text.encode("utf-8"), (name, file)
+
+
+def test_apply_blocks_unlabelled_block_limits_and_path_blocks():
+    import pathlib, tempfile
+    root = pathlib.Path(tempfile.mkdtemp())
+
+    def run(name, files, reply, **kw):
+        orig = _project(root / name / "orig", files)
+        ws = root / name / "ws"
+        workspace.copy_project(orig, ws, max_bytes=1_000_000)
+        return workspace.apply_blocks(ws, reply, original=orig, **kw), orig, ws
+
+    def numbered(count):
+        files = {f"m{i}.py": f"def f{i}():\n    pass\n" for i in range(count)}
+        return files, NL.join(_fenced("python", f"def f{i}():", "    return 1") for i in range(count))
+
+    result, _, _ = run("max", *numbered(workspace.MAX_BLOCKS))
+    assert len(result.written) == workspace.MAX_BLOCKS and not result.errors, result
+    result, _, _ = run("over", *numbered(workspace.MAX_BLOCKS + 1))
+    over = f"{workspace.MAX_BLOCKS + 1} files in one reply; the limit is {workspace.MAX_BLOCKS}"
+    assert not result.written and result.errors == [over], result
+
+    bad = _fenced("python", "def (")  # the limits are checked before anything is parsed
+    result, _, _ = run("over unparsed", {"a.py": "x = 1\n"}, NL.join([bad] * (workspace.MAX_BLOCKS + 1)))
+    assert result.errors == [over], result
+    result, _, _ = run("big unparsed", {"a.py": "x = 1\n"}, _fenced("python", "(" * workspace.MAX_FILE_BYTES))
+    assert f"is over {workspace.MAX_FILE_BYTES} bytes" in result.errors[0], result
+
+    head = "def f():" + NL + "    pass" + NL + "#"
+    for name, extra in (("fits", 0), ("too big", 1)):
+        body = head + "x" * (workspace.MAX_FILE_BYTES - len(head) - 1 + extra)  # the block ends in one newline
+        result, _, _ = run(name, {"a.py": "def f():\n    pass\n"}, _fenced("python", body))
+        if extra:
+            assert not result.written and f"is over {workspace.MAX_FILE_BYTES} bytes" in result.errors[0], result
+        else:
+            assert result.written == ["a.py"] and not result.errors, result
+
+    with mock.patch.object(workspace.ast, "parse", side_effect=MemoryError):
+        result, _, ws = run("no memory", {"a.py": "x = 1\n"}, _fenced("python", "x = 2"))
+    assert not result.written and result.errors[0].startswith("no file blocks found"), result
+    assert (ws / "a.py").read_bytes() == b"x = 1\n"
+
+    files = {"calc.py": _CALC}
+    result, _, ws = run("path", files, _fenced("new.py", "z = 1") + NL + _fenced("python", *_BOTH))
+    assert result.written == ["new.py"] and not result.errors, result
+    assert (ws / "calc.py").read_bytes() == _CALC.encode(), "the python block is ignored"
+
+    orig = _project(root / "off" / "orig", files)
+    result = workspace.apply_blocks(orig, _fenced("python", *_BOTH))  # no original folder: the rule is off
+    assert not result.written and result.errors[0].startswith("no file blocks found"), result
+    assert (orig / "calc.py").read_bytes() == _CALC.encode()
+
+
+def test_apply_blocks_never_places_an_unlabelled_block_in_a_protected_or_missing_file():
+    import pathlib, tempfile
+    root = pathlib.Path(tempfile.mkdtemp())
+    reply = _fenced("python", *_BOTH)
+    for number, (name, protected) in enumerate((("test_calc.py", []), ("test_calc.py", ["other.py"]),
+                                                ("tests/helpers.py", []), ("calc.py", ["calc.py"]))):
+        orig = _project(root / str(number), {name: _CALC})
+        ws = root / f"ws{number}"
+        workspace.copy_project(orig, ws, max_bytes=10_000)
+        result = workspace.apply_blocks(ws, reply, protected=protected, original=orig)
+        assert not result.written and not result.skipped and result.errors, (name, protected, result)
+        assert (ws / name).read_bytes() == _CALC.encode(), name
+
+    orig = _project(root / "orig", {"calc.py": _CALC})
+    for number, text in enumerate(("def (\n", _CALC + "def helper():\n    pass\n")):  # an earlier lap's file
+        ws = _project(root / f"lap{number}", {"calc.py": text})
+        result = workspace.apply_blocks(ws, reply, original=orig)
+        assert result.written == ["calc.py"] and not result.errors, (text, result)
+
+    ws = _project(root / "gone", {"keep.py": "x = 1\n"})
+    result = workspace.apply_blocks(ws, reply, original=orig)
+    assert not result.written and result.errors and not (ws / "calc.py").exists(), result
+
+
+def test_apply_blocks_never_places_an_unlabelled_block_in_a_symlinked_file():
+    import os, pathlib, tempfile
+    root = pathlib.Path(tempfile.mkdtemp())
+    outside = _project(root / "outside", {"calc.py": _CALC})
+    orig = _project(root / "orig", {"keep.py": "x = 1\n"})
+    ws = _project(root / "ws", {"calc.py": _CALC})
+    try:
+        os.symlink(outside / "calc.py", orig / "calc.py")
+    except (OSError, NotImplementedError):
+        print("  (symlinks not permitted here - skipped)")
+        return
+    result = workspace.apply_blocks(ws, _fenced("python", *_BOTH), original=orig)
+    assert not result.written and result.errors, result
+    assert (ws / "calc.py").read_bytes() == _CALC.encode()
+
+    # a symlink in the workspace refuses the whole reply, the block for the ordinary file too
+    orig = _project(root / "orig2", {"calc.py": _CALC, "keep.py": "def keep():\n    pass\n"})
+    ws = _project(root / "ws2", {"keep.py": "old\n"})
+    os.symlink(outside / "calc.py", ws / "calc.py")
+    reply = _fenced("python", "def keep():", "    return 1") + NL + _fenced("python", *_BOTH)
+    result = workspace.apply_blocks(ws, reply, original=orig)
+    assert not result.written and result.errors, result
+    assert (ws / "keep.py").read_bytes() == b"old\n" and (outside / "calc.py").read_bytes() == _CALC.encode()
+
+
 def _assert_git_applies(patch_path, folder):
     """`git apply --check` as outside any repository. Scratch folders sit inside this one, where git
     may skip the paths of a `diff --git` patch (what this tool writes) and exit 0 whatever it says."""
@@ -4819,6 +5055,20 @@ def test_project_escalation_goes_through_apply():
     fixed = (root / "runs" / "proj" / "workspace" / "calc.py").read_text(encoding="utf-8")
     assert "a + b" in fixed, fixed
     install()  # drop the escalation fake so later tests stay offline
+
+
+def test_project_run_places_an_unlabelled_python_block_and_never_one_inside_think():
+    import pathlib, tempfile
+    root = pathlib.Path(tempfile.mkdtemp())
+    calls = []
+    block = FENCE + "python" + NL + "def add(a, b):" + NL + "    return a + b" + NL + FENCE
+    worker = SeqLLM(["<think>" + NL + block + NL + "</think>" + NL + "Done.", block])
+    with mock.patch.object(agent_nodes.sandbox, "run_project_tests", _fake_project_tests(calls)):
+        orig, values = _project_run(root, worker=worker, max_pauses=0)  # a refused reply must not wait for the owner
+    assert values.get("approved") and values["tests_passed"] and values["rejections"] == 1, values
+    assert len(calls) == 1 and "no file blocks found" in worker.prompts[1], (calls, worker.prompts[1])
+    assert values["changed"] == ["calc.py"], values["changed"]
+    assert (orig / "calc.py").read_bytes() == BUGGY["calc.py"].encode(), "original must be untouched"
 
 
 def test_project_prepare_is_idempotent_and_keeps_worker_changes():

@@ -3,6 +3,7 @@
 Everything here is pure file handling with no model calls. `apply_blocks` is the
 security boundary for paths written by a model.
 """
+import ast
 import difflib
 import fnmatch
 import os
@@ -10,6 +11,7 @@ import re
 import shutil
 import stat
 import time
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
@@ -255,6 +257,95 @@ def parse_blocks(reply: str) -> list[tuple[str, str]]:
     return blocks
 
 
+_FENCE = re.compile(r"```|~~~")  # any run of three or more, anywhere
+
+
+def _top_names(source: str | bytes) -> set[tuple[str, str]] | None:
+    """(kind, name) for each top-level function, class, import binding and constant; None if it does not parse.
+
+    Parsed only, never run."""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # odd escapes warn, and -W error would turn that into a failure
+            tree = ast.parse(source)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return None
+    names = set()
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            names.add(("def", node.name))
+        elif isinstance(node, ast.ClassDef):
+            names.add(("class", node.name))
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            names.update(("import", alias.asname or alias.name) for alias in node.names)
+        else:
+            if isinstance(node, ast.Assign):
+                targets = list(node.targets)
+            elif isinstance(node, ast.AnnAssign) and node.value:
+                targets = [node.target]
+            elif isinstance(node, getattr(ast, "TypeAlias", ())):  # Python 3.12 on
+                targets = [node.name]
+            else:
+                continue
+            while targets:  # a loop, so nesting cannot exhaust the stack; attributes and subscripts are not entered
+                target = targets.pop()
+                if isinstance(target, ast.Name):
+                    names.add(("constant", target.id))
+                elif isinstance(target, (ast.Tuple, ast.List)):
+                    targets.extend(target.elts)
+                elif isinstance(target, ast.Starred):
+                    targets.append(target.value)
+    return names
+
+
+def _has_code(names: set[tuple[str, str]]) -> bool:
+    return any(kind in ("def", "class") for kind, _ in names)
+
+
+def _place_blocks(original: Path, root: Path, reply: str, protected) -> tuple[list[tuple[str, str]], str | None]:
+    """(path, content) for unlabelled python blocks, only if each belongs to exactly one existing file.
+
+    A block belongs to a file when it has every top-level name of that file in `original`, and a file without
+    functions or classes takes only a block without them. All or nothing: any doubt returns no blocks, with
+    an error only for the count and size limits."""
+    bodies = []
+
+    def take(m):
+        if m["path"].lower() in ("python", "py"):
+            bodies.append(m["body"])
+            return ""
+        return m[0]
+
+    rest = _BLOCK.sub(take, reply or "")
+    if len(bodies) > MAX_BLOCKS:
+        return [], f"{len(bodies)} files in one reply; the limit is {MAX_BLOCKS}"
+    if any(len(body.encode("utf-8", errors="replace")) > MAX_FILE_BYTES for body in bodies):
+        return [], f"python block: file is over {MAX_FILE_BYTES} bytes"
+    if _FENCE.search(rest):  # an unfinished, unclear or other block: applying the others would lose it
+        return [], None
+    wanted = [_top_names(body) for body in bodies]
+    if not wanted or None in wanted:
+        return [], None
+    barred = (*protected, *DEFAULT_PROTECTED)  # a test is never a target, even if test edits are allowed
+    files = {}
+    for name in project_files(original):
+        path = original / name
+        if name.endswith(".py") and not is_protected(name, barred) and path.stat().st_size <= MAX_FILE_BYTES:
+            names = _top_names(path.read_bytes())
+            if names:
+                files[name] = names
+    placed = {}
+    for body, found in zip(bodies, wanted):
+        matches = [name for name, names in files.items() if names <= found and _has_code(names) == _has_code(found)]
+        if len(matches) != 1 or matches[0] in placed:
+            return [], None
+        target, error = _check_path(root, matches[0])  # here too, so one bad target refuses the whole reply
+        if error or not target.is_file():
+            return [], None
+        placed[matches[0]] = body
+    return list(placed.items()), None
+
+
 def _check_path(root: Path, raw: str) -> tuple[Path | None, str | None]:
     """The resolved target inside `root`, or an error string."""
     if "\\" in raw or ":" in raw:
@@ -300,10 +391,17 @@ def protected_changes(original: Path, root: Path, patterns) -> list[str]:
     return changed
 
 
-def apply_blocks(root: Path, reply: str, protected=DEFAULT_PROTECTED) -> Applied:
-    """Write the reply's file blocks into `root`. Bad blocks are reported, never written."""
+def apply_blocks(root: Path, reply: str, protected=DEFAULT_PROTECTED, original: Path | None = None) -> Applied:
+    """Write the reply's file blocks into `root`. Bad blocks are reported, never written.
+
+    With `original` (the untouched project), a reply with no path block may still be placed; see `_place_blocks`."""
     result = Applied()
     blocks = parse_blocks(reply)
+    if not blocks and original is not None:
+        blocks, error = _place_blocks(Path(original), Path(root), reply, protected)
+        if error:
+            result.errors.append(error)
+            return result
     if not blocks:
         result.errors.append("no file blocks found; reply with one ```path/to/file.py block "
                              "per changed file, containing the complete new file")

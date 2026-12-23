@@ -317,6 +317,13 @@ requirements: ['six==1.17.0']       # optional; installed at image build time on
   replies with whole files (` ```path/to/file.py ` blocks), which are applied only if the
   path is relative and inside the project (no `..`, drive letters, symlinks or `.git`).
   A bad path fails the lap; nothing from that reply is tested.
+  A reply with no path block at all can still be applied: each block labelled `python` or `py`
+  must have every top-level function, class, import and constant (type aliases included) of
+  exactly one existing `.py` file in your project (never a test or protected file), and no two
+  blocks may match the same file. A file without functions or classes matches only a block
+  without them. A file with none of these names, over 100,000 bytes, or that does not parse is
+  never matched. Any other code fence in the reply (three or more backticks or tildes outside
+  those blocks) refuses it. If any block cannot be placed this way, nothing is written.
 - Tests run with `pytest` (`python -I -m pytest`, pinned in the image) in the Docker sandbox:
   workspace mounted read-only, no network. On POSIX systems (not Windows) the loop first adds
   read permission (and enter permission on folders) for every user, because the container runs
