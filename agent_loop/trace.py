@@ -18,7 +18,7 @@ MAX_TEXT = 50_000       # one prompt or reply; longer text is cut
 MAX_UPDATE_TEXT = 4_000  # one field of a node update
 _lock = threading.Lock()
 _sink: Path | None = None  # one run at a time per process, evals included
-_spent: dict = {}  # the state's `tokens` shape, for every call that returned since start_count()
+_spent: dict = {}  # the state's `tokens` shape: returned calls, lost laps and failed escalations since start_count()
 
 
 def begin(path: Path | None) -> None:
@@ -58,6 +58,11 @@ def emit(event: str, **fields) -> None:
 RETRY_WAIT = 5.0  # seconds before the one retry of a transient server error
 
 
+def is_repeat_abort(exc: Exception) -> bool:
+    """Ollama aborting a generation that got stuck repeating tokens (status -1)."""
+    return getattr(exc, "status_code", None) == -1 and "repeat limit" in str(exc).lower()
+
+
 def _transient(exc: Exception) -> bool:
     """A failure worth one more try: a server-side error (5xx) such as Ollama's occasional CUDA
     crash, or Ollama aborting a generation that got stuck repeating tokens (status -1; sampling is
@@ -65,7 +70,28 @@ def _transient(exc: Exception) -> bool:
     status = getattr(exc, "status_code", None)
     if not isinstance(status, int) or isinstance(status, bool):
         return False
-    return status in (500, 502, 503, 504) or (status == -1 and "repeat limit" in str(exc).lower())
+    return status in (500, 502, 503, 504) or is_repeat_abort(exc)
+
+
+def _check_gpu(role: str, model_of: str | None, started: float, ran: dict) -> None:
+    """Under ollama_gpu_only, stop the run if the call just made left a model partly on the CPU.
+    `ran` is what the call used, kept if the deadline cuts the check."""
+    spec = CONFIG["models"].get(model_of or role, "")
+    if not (CONFIG.get("ollama_gpu_only") and spec.startswith("ollama:")) or deadline.expired():
+        return
+    try:
+        off = ollama_models_off_gpu(spec.partition(":")[2])  # right after the call, while that model is loaded
+        if off:
+            raise OffGpuError(f"Ollama ran {', '.join(off)} partly on the CPU; ollama_gpu_only stops the run")
+    except OffGpuError as exc:
+        emit("llm_error", role=role, seconds=round(time.monotonic() - started, 2), error=clean(str(exc), 400))
+        raise
+    except deadline.AttemptTimeout as exc:
+        # the check was cut by the deadline, but the call had already returned: its tokens are kept
+        emit("llm_error", role=role, seconds=round(time.monotonic() - started, 2), error=clean(str(exc), 400))
+        name = "escalate" if role == "escalation" else role  # the name the node reports its tokens under
+        _spent.update(merge_usage(_spent, {name: ran}))
+        raise
 
 
 def llm_call(role: str, model, prompt: str, model_of: str | None = None):
@@ -74,7 +100,9 @@ def llm_call(role: str, model, prompt: str, model_of: str | None = None):
     `model_of` names the config role whose model answers when the trace role is a different name
     (the reflection step is traced as "reflect" and answered by the worker's model).
     A transient server error is retried exactly once, after a short wait, and the retry is
-    recorded as llm_retry. Any other error, or a second failure, propagates."""
+    recorded as llm_retry. Any other error, or a second failure, propagates. A worker or reviewer
+    call whose second try hit the repeat limit is still counted, as one call with no tokens: the
+    node turns it into a lost lap."""
     emit("llm_start", role=role, model=CONFIG["models"].get(model_of or role, "?"), prompt=clean(prompt))
     started = time.monotonic()
     for attempt in (1, 2):
@@ -90,30 +118,21 @@ def llm_call(role: str, model, prompt: str, model_of: str | None = None):
                 time.sleep(wait)
                 if not deadline.expired():
                     continue
+            lost_lap = role in ("worker", "reviewer") and is_repeat_abort(exc) and not deadline.expired()
+            if lost_lap:
+                _check_gpu(role, model_of, started, usage(None))  # the model ran, so this still applies
             emit("llm_error", role=role, seconds=round(time.monotonic() - started, 2),
                  error=clean(f"{type(exc).__name__}: {exc}", 400))
+            if lost_lap:
+                _spent.update(merge_usage(_spent, {role: usage(None)}))
             # a failed escalation call still ran: the attempt's result counts it as escalated
-            # (other failed calls add no tokens or laps: the tests count only calls that returned)
+            # (other failed calls, bar a lost lap above, add no tokens or laps)
             if role == "escalation":
                 _spent.update(merge_usage(_spent, {"escalate": {"calls": 1}}))
             if deadline.expired() and not isinstance(exc, deadline.AttemptTimeout):
                 raise deadline.AttemptTimeout("the attempt ran past its deadline during a model call") from exc
             raise
-    spec = CONFIG["models"].get(model_of or role, "")
-    if CONFIG.get("ollama_gpu_only") and spec.startswith("ollama:") and not deadline.expired():
-        try:
-            off = ollama_models_off_gpu(spec.partition(":")[2])  # right after the call, while that model is loaded
-            if off:
-                raise OffGpuError(f"Ollama ran {', '.join(off)} partly on the CPU; ollama_gpu_only stops the run")
-        except OffGpuError as exc:
-            emit("llm_error", role=role, seconds=round(time.monotonic() - started, 2), error=clean(str(exc), 400))
-            raise
-        except deadline.AttemptTimeout as exc:
-            # the check was cut by the deadline, but the call had already returned: its tokens are kept
-            emit("llm_error", role=role, seconds=round(time.monotonic() - started, 2), error=clean(str(exc), 400))
-            name = "escalate" if role == "escalation" else role  # the name the node reports its tokens under
-            _spent.update(merge_usage(_spent, {name: usage(resp)}))
-            raise
+    _check_gpu(role, model_of, started, usage(resp))
     name = "escalate" if role == "escalation" else role  # the name the node reports its tokens under
     _spent.update(merge_usage(_spent, {name: usage(resp)}))
     meta = getattr(resp, "usage_metadata", None) or {}
