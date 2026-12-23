@@ -34,7 +34,8 @@ def answers(base_url: str) -> bool:
     """True when the server lists its models (HTTP 200 on <base url>/models)."""
     try:
         # trust_env=False: the server is on this machine, no proxy from the environment may see this.
-        return httpx.get(f"{base_url}/models", timeout=deadline.quick(3), trust_env=False).status_code == 200
+        with httpx.Client(transport=deadline.LimitTransport(), trust_env=False) as client:
+            return client.get(f"{base_url}/models", timeout=deadline.quick(3)).status_code == 200
     except httpx.HTTPError:
         return False
 

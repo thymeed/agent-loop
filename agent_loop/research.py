@@ -7,7 +7,8 @@ from . import deadline
 
 ARXIV_API = "https://export.arxiv.org/api/query"
 _NS = {"a": "http://www.w3.org/2005/Atom"}
-FETCH_TIMEOUT = 20
+FETCH_TIMEOUT = 20  # for each step of the fetch
+FETCH_TOTAL = 60  # for all of it
 MIN_QUOTE_WORDS = 4
 
 # [arXiv:2312.00752] next to "an exact quote from the abstract"
@@ -57,11 +58,16 @@ def parse_feed(xml_text: str) -> list[dict]:
 
 def _client() -> httpx.Client:
     """The client for arXiv, the one outside request: it follows the environment's proxies, and every connection,
-    through a proxy or not, is cut at the eval attempt's deadline."""
+    through a proxy or not, is cut at the eval attempt's deadline. Everything the client does, redirects included,
+    also ends within FETCH_TOTAL seconds of its making."""
     client = httpx.Client(timeout=FETCH_TIMEOUT, follow_redirects=True)
+    limit = deadline._Limit()
+    limit.start(FETCH_TOTAL)
     for transport in (client._transport, *client._mounts.values()):
         if transport is not None:  # None: NO_PROXY, the plain transport is used
-            deadline.cut_sockets(transport, look_up_names=True)
+            deadline.cut_sockets(transport)
+            # outside the deadline's wrapper: a spent total is then a plain httpx timeout, not AttemptTimeout
+            deadline.limit_sockets(transport, limit, deadline.look_up_within_the_attempt)
     return client
 
 

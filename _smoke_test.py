@@ -9438,21 +9438,20 @@ def test_ollama_client_ignores_proxies_from_the_environment():
 
 def test_eval_preflight_ignores_proxies_from_the_environment():
     """The model-availability check talks to the local Ollama; a proxy in the environment must not see it.
-    Fails when preflight() calls httpx.get without trust_env=False."""
+    Fails when preflight()'s client would take a proxy from the environment."""
     import httpx
     seen = []
 
-    def get_like_httpx(url, **kwargs):
-        # what httpx.get would do with these arguments: build a client and pick the transport for the URL
-        with httpx.Client(trust_env=kwargs.get("trust_env", True)) as client:
-            transport = client._transport_for_url(httpx.URL(url))
-            assert hasattr(transport, "_pool"), "httpx changed its internals: update this check"
-            seen.append(getattr(transport._pool, "_proxy_url", None))
+    def get(client, url, **kwargs):
+        # the transport this client would send the URL through
+        transport = client._transport_for_url(httpx.URL(url))
+        assert hasattr(transport, "_pool"), "httpx changed its internals: update this check"
+        seen.append(getattr(transport._pool, "_proxy_url", None))
         return mock.Mock(json=lambda: {"models": [{"name": m} for m in ("gemma3:4b", "qwen2.5-coder:7b", "qwen3:8b")]})
 
     proxy = "http://10.9.9.9:3128"
     env = {k: proxy for k in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy")}
-    with mock.patch.dict(os.environ, env), mock.patch.object(evals.httpx, "get", get_like_httpx), \
+    with mock.patch.dict(os.environ, env), mock.patch.object(httpx.Client, "get", get), \
             mock.patch.dict(evals.CONFIG["models"], {"escalation": "ollama:qwen3:8b"}):  # no openai: server to ask
         os.environ.pop("NO_PROXY", None)
         os.environ.pop("no_proxy", None)
@@ -9492,7 +9491,7 @@ def test_preflight_stops_before_a_run_when_an_openai_server_is_down():
     models = {"lead": "ollama:gemma3:4b", "worker": "ollama:qwen2.5-coder:7b",
               "reviewer": "ollama:qwen2.5-coder:7b", "escalation": "openai:big@http://127.0.0.1:8080/v1"}
     settings = {"start": ["x.bat"], "ready_timeout": 5}
-    with mock.patch.object(evals.httpx, "get", lambda url, **kw: tags), \
+    with mock.patch.object(evals.httpx.Client, "get", lambda client, url, **kw: tags), \
             mock.patch.dict(evals.CONFIG, {"models": models, "escalation_server": settings}), \
             mock.patch.object(evals, "unreachable_servers", unreachable):
         try:
@@ -10511,14 +10510,25 @@ def test_the_arxiv_client_keeps_the_proxies_of_the_environment_and_cuts_every_co
         for name in _NO_PROXY_ENV:
             os.environ.pop(name, None)
         with research._client() as plain:
-            assert isinstance(plain._transport._pool._network_backend, deadline._DeadlineBackend)
+            assert isinstance(plain._transport._pool._network_backend, deadline._LimitBackend)
+            assert isinstance(plain._transport._pool._network_backend._inner, deadline._DeadlineBackend)
             assert plain.follow_redirects and plain.timeout.read == research.FETCH_TIMEOUT
         os.environ["HTTPS_PROXY"] = "http://10.9.9.9:3128"
         with research._client() as client:
             import httpx
             via = client._transport_for_url(httpx.URL(research.ARXIV_API))
             assert via is not client._transport and via._pool._proxy_url.host == b"10.9.9.9"
-            assert isinstance(via._pool._network_backend, deadline._DeadlineBackend)
+            assert isinstance(via._pool._network_backend, deadline._LimitBackend)
+            assert isinstance(via._pool._network_backend._inner, deadline._DeadlineBackend)
+            assert via._pool._network_backend._limit is client._transport._pool._network_backend._limit
+
+
+def _arxiv_backend(backend):
+    """`backend` wrapped as the arXiv client wraps a pool's, with a total limit far off."""
+    from agent_loop import deadline
+    limit = deadline._Limit()
+    limit.start(1000)
+    return deadline._LimitBackend(deadline._DeadlineBackend(backend), limit, deadline.look_up_within_the_attempt)
 
 
 def test_the_name_lookup_stops_at_the_deadline():
@@ -10545,8 +10555,8 @@ def test_the_name_lookup_stops_at_the_deadline():
         with mock.patch.object(socket, "getaddrinfo", fake):
             try:
                 with deadline.until(100.05):
-                    deadline._DeadlineBackend(backend, look_up_names=True).connect_tcp("arxiv.example", 443,
-                                                                                       timeout=60)
+                    _arxiv_backend(backend).connect_tcp("arxiv.example", 443,
+                                                        timeout=60)
             except deadline.AttemptTimeout:
                 pass
             else:
@@ -10585,15 +10595,15 @@ def test_each_looked_up_address_is_tried_in_turn():
         with mock.patch.object(socket, "getaddrinfo", fake):
             backend = Backend(refuse={"::1"})
             with deadline.until(130):
-                stream = deadline._DeadlineBackend(backend, look_up_names=True).connect_tcp("arxiv.example", 443,
-                                                                                             timeout=60)
+                stream = _arxiv_backend(backend).connect_tcp("arxiv.example", 443,
+                                                             timeout=60)
             assert stream is not None
             assert backend.calls == [("::1", 443), ("127.0.0.1", 443)], backend.calls
             backend = Backend(refuse={"::1", "127.0.0.1"})
             with deadline.until(130):
                 try:
-                    deadline._DeadlineBackend(backend, look_up_names=True).connect_tcp("arxiv.example", 443,
-                                                                                       timeout=60)
+                    _arxiv_backend(backend).connect_tcp("arxiv.example", 443,
+                                                        timeout=60)
                 except httpcore.ConnectError:
                     pass
                 else:
@@ -10622,8 +10632,8 @@ def test_a_failed_name_lookup_is_a_connect_error():
         with mock.patch.object(socket, "getaddrinfo", fake):
             with deadline.until(130):
                 try:
-                    deadline._DeadlineBackend(backend, look_up_names=True).connect_tcp("arxiv.example", 443,
-                                                                                       timeout=60)
+                    _arxiv_backend(backend).connect_tcp("arxiv.example", 443,
+                                                        timeout=60)
                 except httpcore.ConnectError:
                     pass
                 else:
@@ -10652,8 +10662,8 @@ def test_a_name_lookup_with_no_address_is_a_connect_error():
         with mock.patch.object(socket, "getaddrinfo", fake):
             with deadline.until(130):
                 try:
-                    deadline._DeadlineBackend(backend, look_up_names=True).connect_tcp("arxiv.example", 443,
-                                                                                       timeout=60)
+                    _arxiv_backend(backend).connect_tcp("arxiv.example", 443,
+                                                        timeout=60)
                 except httpcore.ConnectError:
                     pass
                 else:
@@ -10693,15 +10703,15 @@ def test_a_timed_out_address_moves_on_to_the_next_one():
         with mock.patch.object(socket, "getaddrinfo", fake):
             backend = Backend(time_out={"::1"})
             with deadline.until(1000):
-                stream = deadline._DeadlineBackend(backend, look_up_names=True).connect_tcp("arxiv.example", 443,
-                                                                                             timeout=10)
+                stream = _arxiv_backend(backend).connect_tcp("arxiv.example", 443,
+                                                             timeout=10)
             assert stream is not None
             assert backend.calls == [("::1", 443), ("127.0.0.1", 443)], backend.calls
             backend = Backend(time_out={"::1", "127.0.0.1"})
             with deadline.until(1000):
                 try:
-                    deadline._DeadlineBackend(backend, look_up_names=True).connect_tcp("arxiv.example", 443,
-                                                                                        timeout=10)
+                    _arxiv_backend(backend).connect_tcp("arxiv.example", 443,
+                                                        timeout=10)
                 except httpcore.ConnectTimeout:
                     pass
                 else:
@@ -10710,8 +10720,8 @@ def test_a_timed_out_address_moves_on_to_the_next_one():
             backend = Backend(time_out={"::1"})
             with deadline.until(130):
                 try:
-                    deadline._DeadlineBackend(backend, look_up_names=True).connect_tcp("arxiv.example", 443,
-                                                                                        timeout=60)
+                    _arxiv_backend(backend).connect_tcp("arxiv.example", 443,
+                                                        timeout=60)
                 except deadline.AttemptTimeout:
                     pass
                 else:
@@ -10740,8 +10750,8 @@ def test_a_name_lookup_error_that_is_not_an_oserror_is_a_connect_error():
         with mock.patch.object(socket, "getaddrinfo", fake):
             with deadline.until(130):
                 try:
-                    deadline._DeadlineBackend(backend, look_up_names=True).connect_tcp("arxiv.example", 443,
-                                                                                        timeout=60)
+                    _arxiv_backend(backend).connect_tcp("arxiv.example", 443,
+                                                        timeout=60)
                 except httpcore.ConnectError as exc:
                     assert "UnicodeError" in str(exc), str(exc)
                     assert isinstance(exc.__cause__, UnicodeError), exc.__cause__
@@ -10750,7 +10760,7 @@ def test_a_name_lookup_error_that_is_not_an_oserror_is_a_connect_error():
     assert backend.calls == [], backend.calls
 
 
-def test_names_are_looked_up_only_by_the_arxiv_client_and_only_under_a_deadline():
+def test_only_the_arxiv_client_looks_names_up_within_the_attempt_and_the_deadline_backend_looks_none_up():
     from agent_loop import deadline, research
     import socket
 
@@ -10761,29 +10771,20 @@ def test_names_are_looked_up_only_by_the_arxiv_client_and_only_under_a_deadline(
         def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
             self.calls.append((host, port))
 
-    calls = []
-
-    def fake(host, port, *args, **kwargs):
-        calls.append((host, port))
-        return []
-
-    with mock.patch.object(deadline, "_clock", lambda: 100.0):
-        with mock.patch.object(socket, "getaddrinfo", fake):
+    with mock.patch.object(deadline, "_clock", lambda: 100.0), \
+            mock.patch.object(socket, "getaddrinfo", side_effect=AssertionError("looked up")):
+        for at in (130, None):
             backend = Backend()
-            with deadline.until(130):
+            with deadline.until(at):
                 deadline._DeadlineBackend(backend).connect_tcp("h", 1, timeout=60)
             assert backend.calls == [("h", 1)], backend.calls
-            backend = Backend()
-            with deadline.until(None):
-                deadline._DeadlineBackend(backend, look_up_names=True).connect_tcp("h", 1, timeout=60)
-            assert backend.calls == [("h", 1)], backend.calls
-            assert calls == [], calls
 
     with mock.patch.dict(os.environ):
         for name in _NO_PROXY_ENV:
             os.environ.pop(name, None)
         with research._client() as client:
-            assert client._transport._pool._network_backend._look_up_names is True
+            assert client._transport._pool._network_backend._look_up is deadline.look_up_within_the_attempt
+    assert deadline.LimitTransport()._pool._network_backend._look_up is deadline._resolve
 
 
 def test_a_retry_after_header_is_dropped_only_while_a_deadline_is_set():
@@ -10869,11 +10870,8 @@ def test_quick_local_requests_get_at_most_the_time_left_and_their_own_limit_past
             seen.append(kw["timeout"])
             raise httpx.ConnectError("down")
 
-    def get(url, **kw):
-        seen.append(kw["timeout"])
-        raise httpx.ConnectError("down")
     with mock.patch.object(deadline, "_clock", lambda: 100.0), mock.patch.object(httpx, "Client", Client), \
-            mock.patch.object(server_mod.httpx, "get", get), mock.patch.dict(os.environ, {"OLLAMA_HOST": "127.0.0.1:9"}):
+            mock.patch.dict(os.environ, {"OLLAMA_HOST": "127.0.0.1:9"}):
         # past the deadline the server check still works (the server is being stopped); the unload asks nothing
         for at, want in ((None, [3, 5]), (101, [1, 1]), (160, [3, 5]), (100, [3]), (90, [3])):
             seen.clear()
@@ -10881,6 +10879,424 @@ def test_quick_local_requests_get_at_most_the_time_left_and_their_own_limit_past
                 assert server_mod.answers("http://127.0.0.1:1/v1") is False
                 assert config.unload_ollama_models() == []
             assert seen == want, (at, seen)
+
+
+class _FakeNet:
+    """A fake httpcore backend on a fake clock. `head` and `body` are lists of (seconds, bytes) pieces of every reply,
+    `connects` maps an address to (seconds, error class or None). A step longer than its timeout times out."""
+
+    def __init__(self, head=None, body=None, connects=None, json=None):
+        import json as _json
+        data = _json.dumps(json if json is not None else {"models": [
+            {"name": n, "size": 1, "size_vram": 1} for n in ("gemma3:4b", "qwen2.5-coder:7b", "qwen3:8b")]}).encode()
+        top = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n"
+        self.body = body if body is not None else [(0, data)]
+        self.head = head if head is not None else [(0, top % sum(len(b) for _, b in self.body))]
+        self.connects, self.now, self.calls, self.hosts, self.pending = connects or {}, [100.0], [], [], []
+
+    def step(self, name, timeout, seconds, error):
+        self.calls.append((name, timeout))
+        assert timeout is None or timeout > 0, self.calls
+        if timeout is not None and seconds > timeout:
+            self.now[0] += timeout
+            raise error("timed out")
+        self.now[0] += seconds
+
+    def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+        import httpcore
+        self.hosts.append(host)
+        seconds, error = self.connects.get(host, (0, None))
+        self.step("connect", timeout, seconds, httpcore.ConnectTimeout)
+        if error is not None:
+            raise error("scripted")
+        return self
+
+    def write(self, buffer, timeout=None):
+        import httpcore
+        self.step("write", timeout, 0, httpcore.WriteTimeout)
+        if buffer.startswith((b"GET ", b"POST ")):
+            self.pending = [*self.head, *self.body]
+
+    def read(self, max_bytes, timeout=None):
+        import httpcore
+        seconds, data = self.pending[0]
+        self.step("read", timeout, seconds, httpcore.ReadTimeout)
+        self.pending.pop(0)
+        return data
+
+    def start_tls(self, ssl_context, server_hostname=None, timeout=None):
+        import httpcore
+        self.step("start_tls", timeout, 0, httpcore.ConnectTimeout)
+        return self
+
+    def get_extra_info(self, info):
+        return False if info == "is_readable" else None
+
+    def close(self):
+        pass
+
+
+@contextlib.contextmanager
+def _fake_net(net, addresses=("127.0.0.1",)):
+    """Every new pool connects through `net`, on its clock; a name resolves to `addresses`."""
+    import socket
+    from httpcore._sync import connection_pool
+    from agent_loop import deadline
+
+    def getaddrinfo(host, port, *args, **kwargs):
+        return [(None, None, None, "", (a, port)) for a in addresses]
+    with mock.patch.object(connection_pool, "SyncBackend", lambda: net), \
+            mock.patch.object(deadline, "_clock", lambda: net.now[0]), \
+            mock.patch.object(socket, "getaddrinfo", getaddrinfo), \
+            mock.patch.dict(os.environ, {"OLLAMA_HOST": "http://127.0.0.1:11434"}):
+        yield net
+
+
+def _limited_get(url="http://127.0.0.1:1/x", timeout=5):
+    import httpx
+    from agent_loop import deadline
+    with httpx.Client(transport=deadline.LimitTransport(), trust_env=False, timeout=timeout) as client:
+        return client.get(url)
+
+
+def _fails_with(error, call):
+    try:
+        call()
+    except error as exc:
+        return exc
+    raise AssertionError(f"{error.__name__} was not raised")
+
+
+_PIECES = [(1, b"x")] * 12
+
+
+def test_limit_transport_ends_a_reply_sent_in_pieces_within_the_total_limit():
+    import httpx
+    head = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+    for net, reads in ((_FakeNet(body=_PIECES), [5, 5, 4, 3, 2, 1]),
+                       (_FakeNet(head=[(1, bytes([b])) for b in head], body=[]), [5, 4, 3, 2, 1])):
+        with _fake_net(net):
+            _fails_with(httpx.ReadTimeout, _limited_get)
+        assert net.now[0] == 105, net.calls
+        assert [t for n, t in net.calls if n == "read"] == reads, net.calls  # then the socket is not asked
+
+
+def test_limit_transport_allows_a_reply_that_takes_exactly_the_limit():
+    with _fake_net(_FakeNet(body=[(1, b"x")] * 5)) as net:
+        assert _limited_get().content == b"xxxxx"
+    assert net.now[0] == 105
+
+
+def test_limit_transport_counts_a_slow_connect_against_the_reads_and_writes():
+    import httpx
+    with _fake_net(_FakeNet(body=_PIECES, connects={"127.0.0.1": (3, None)})) as net:
+        _fails_with(httpx.ReadTimeout, _limited_get)
+    assert net.now[0] == 105 and ("write", 2) in net.calls, net.calls
+    with _fake_net(_FakeNet(connects={"127.0.0.1": (5, None)})) as net:  # nothing left: no write reaches the socket
+        _fails_with(httpx.WriteTimeout, _limited_get)
+    assert net.calls == [("connect", 5)], net.calls
+
+
+def test_limit_transport_shares_one_limit_between_the_addresses_of_a_name():
+    import httpcore
+    import httpx
+    refused, gave_up = httpcore.ConnectError, httpcore.ConnectTimeout
+    two = ("::1", "127.0.0.1")
+    for connects, want in (({"::1": (1, refused)}, [2.5, 4]), ({"::1": (2, gave_up)}, [2.5, 3])):
+        with _fake_net(_FakeNet(connects=connects), two) as net:
+            assert _limited_get("http://localhost:1/x").status_code == 200
+        assert [t for n, t in net.calls if n == "connect"] == want and net.hosts == list(two), net.calls
+    with _fake_net(_FakeNet(connects={"::1": (3, gave_up), "127.0.0.1": (9, None)}), two) as net:
+        _fails_with(httpx.ConnectTimeout, lambda: _limited_get("http://localhost:1/x"))
+    assert net.now[0] == 105 and net.calls == [("connect", 2.5), ("connect", 2.5)], net.calls
+    with _fake_net(_FakeNet(connects={"::1": (0, refused), "127.0.0.1": (0, refused)}), two):
+        _fails_with(httpx.ConnectError, lambda: _limited_get("http://localhost:1/x"))
+
+
+def test_limit_transport_tries_the_next_address_when_one_stays_silent():
+    import httpx
+    import httpcore
+    two, three = ("::1", "127.0.0.1"), ("::1", "127.0.0.1", "127.0.0.2")
+    silent = (99, None)
+    with _fake_net(_FakeNet(connects={"::1": silent, "127.0.0.1": (2, None)}), two) as net:
+        assert _limited_get("http://localhost:1/x").status_code == 200
+    assert net.calls[:2] == [("connect", 2.5), ("connect", 2.5)] and net.now[0] == 104.5, net.calls
+    connects = {"::1": (1, httpcore.ConnectError), "127.0.0.1": silent}  # the refusal leaves its unused time
+    with _fake_net(_FakeNet(connects=connects), three) as net:
+        assert _limited_get("http://localhost:1/x", timeout=6).status_code == 200
+    assert [t for n, t in net.calls if n == "connect"] == [2, 2.5, 2.5], net.calls
+    with _fake_net(_FakeNet(connects={a: silent for a in three}), three) as net:
+        _fails_with(httpx.ConnectTimeout, lambda: _limited_get("http://localhost:1/x", timeout=6))
+    assert net.now[0] == 106 and net.calls == [("connect", 2)] * 3, net.calls
+
+
+def test_limit_transport_bounds_the_name_lookup_and_reports_its_failure():
+    import socket
+    import httpx
+    from agent_loop import deadline
+    waits = []
+
+    class Hung:
+        def __init__(self, **kwargs):
+            pass
+
+        def start(self):
+            pass
+
+        def join(self, wait):
+            waits.append(wait)
+
+        def is_alive(self):
+            return True
+    with _fake_net(_FakeNet()) as net, mock.patch.object(deadline.threading, "Thread", Hung):
+        _fails_with(httpx.ConnectTimeout, lambda: _limited_get("http://localhost:1/x"))
+    assert waits == [5] and net.calls == [], (waits, net.calls)
+
+    def fail(*args, **kwargs):
+        raise socket.gaierror("no such name")
+    with _fake_net(_FakeNet()) as net, mock.patch.object(socket, "getaddrinfo", fail):
+        _fails_with(httpx.ConnectError, lambda: _limited_get("http://localhost:1/x"))
+    assert net.calls == []
+    with _fake_net(_FakeNet(), ()) as net:
+        _fails_with(httpx.ConnectError, lambda: _limited_get("http://localhost:1/x"))
+    assert net.calls == []
+
+
+def test_limit_transport_looks_up_no_ip_literal():
+    import socket
+    for url, host in (("http://127.0.0.1:1/x", "127.0.0.1"), ("http://[::1]:1/x", "::1")):
+        looked_up = AssertionError("looked up")
+        with _fake_net(_FakeNet()) as net, mock.patch.object(socket, "getaddrinfo", side_effect=looked_up):
+            assert _limited_get(url).status_code == 200
+        assert net.hosts == [host]
+
+
+def test_limit_transport_gives_no_socket_a_zero_or_oversized_timeout():
+    import httpx
+    from agent_loop import deadline
+    with _fake_net(_FakeNet()) as net:
+        _fails_with(httpx.ConnectTimeout, lambda: _limited_get(timeout=0))
+    assert net.calls == []
+    for timeout in (1e12, None):
+        with _fake_net(_FakeNet()) as net:
+            assert _limited_get("https://127.0.0.1:1/x", timeout).status_code == 200
+        assert {t for _, t in net.calls} == {deadline._MAX_WAIT} and ("start_tls", deadline._MAX_WAIT) in net.calls
+
+
+def test_limit_transport_gives_each_request_on_one_client_a_fresh_limit():
+    import httpx
+    from agent_loop import deadline
+    with _fake_net(_FakeNet(body=[(4, b"x")])) as net, \
+            httpx.Client(transport=deadline.LimitTransport(), trust_env=False, timeout=5) as client:
+        assert client.get("http://127.0.0.1:1/x").content == b"x"
+        net.now[0] += 60
+        assert client.get("http://127.0.0.1:1/x").content == b"x"
+        net.body = [(6, b"x")]
+        _fails_with(httpx.ReadTimeout, lambda: client.get("http://127.0.0.1:1/x"))
+    assert net.hosts == ["127.0.0.1"], net.hosts  # one connection, kept alive
+
+
+def test_limit_backend_around_the_deadline_backend_lets_attempt_timeout_through():
+    from agent_loop import deadline
+    with _fake_net(_FakeNet(connects={"127.0.0.1": (9, None)})) as net, deadline.until(102):
+        limit = deadline._Limit()
+        limit.start(5)
+        backend = deadline._LimitBackend(deadline._DeadlineBackend(net), limit)
+        _fails_with(deadline.AttemptTimeout, lambda: backend.connect_tcp("127.0.0.1", 1, timeout=5))
+    assert net.calls == [("connect", 2)]
+
+
+def test_limit_backend_cuts_a_unix_socket_connect_and_passes_sleep_on():
+    from agent_loop import deadline
+    seen = []
+    inner = SimpleNamespace(connect_unix_socket=lambda path, timeout=None, socket_options=None: seen.append(timeout),
+                            sleep=seen.append)
+    with mock.patch.object(deadline, "_clock", lambda: 100.0):
+        limit = deadline._Limit()
+        limit.start(3)
+        backend = deadline._LimitBackend(inner, limit)
+        backend.connect_unix_socket("x", timeout=5)
+        backend.sleep(7)
+    assert seen == [3, 7], seen
+
+
+def test_limit_transport_fails_loudly_without_the_pool_backend():
+    import httpx
+    from agent_loop import deadline
+    def no_backend(self, **kwargs):
+        self._pool = SimpleNamespace()
+    with mock.patch.object(httpx.HTTPTransport, "__init__", no_backend):
+        _fails_with(AttributeError, deadline.LimitTransport)
+
+
+def _four_checks():
+    """(name, call, result inside the limit, result when the limit runs out) of each short local check."""
+    from agent_loop import config, server as server_mod
+
+    def gpu():
+        try:
+            return config.ollama_models_off_gpu("gemma3:4b")
+        except config.OffGpuError:
+            return "off gpu error"
+
+    def preflight():
+        try:
+            with mock.patch.dict(evals.CONFIG["models"], {"escalation": "ollama:qwen3:8b"}):
+                return evals.preflight()
+        except SystemExit as exc:
+            assert "Ollama is not reachable" in str(exc) and "ReadTimeout" in str(exc), exc
+            return "not reachable"
+    return (("answers", lambda: server_mod.answers("http://127.0.0.1:1/v1"), True, False),
+            ("unload", config.unload_ollama_models, ["gemma3:4b", "qwen2.5-coder:7b", "qwen3:8b"], []),
+            ("gpu", gpu, [], "off gpu error"),
+            ("preflight", preflight, None, "not reachable"))
+
+
+def test_the_four_short_checks_pass_inside_their_limit_and_ignore_proxies():
+    proxy = "http://10.9.9.9:3128"
+    env = {k: proxy for k in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy")}
+    for name, call, good, _ in _four_checks():
+        with _fake_net(_FakeNet()) as net, mock.patch.dict(os.environ, env):
+            os.environ.pop("NO_PROXY", None)
+            os.environ.pop("no_proxy", None)
+            assert call() == good, name
+        assert set(net.hosts) == {"127.0.0.1"}, (name, net.hosts)
+
+
+def test_the_four_short_checks_end_within_their_total_limit_when_the_reply_comes_in_pieces():
+    for (name, call, _, bad), seconds in zip(_four_checks(), (3, 5, 5, 5)):
+        with _fake_net(_FakeNet(body=[(1, b" ")] * 12)) as net:
+            assert call() == bad, name
+        assert net.now[0] == 100 + seconds, (name, net.calls)
+
+
+def test_unload_gives_each_request_its_own_total_of_five_seconds():
+    from agent_loop import config
+    import json
+    data = json.dumps({"models": [{"name": "a"}, {"name": "b"}]}).encode()
+    with _fake_net(_FakeNet(body=[(4, data)])) as net:
+        assert config.unload_ollama_models() == ["a", "b"]
+    assert net.now[0] == 112
+
+
+def test_gpu_check_in_pieces_cut_by_the_attempt_is_a_timeout_not_off_gpu():
+    from agent_loop import config, deadline
+    with _fake_net(_FakeNet(body=_PIECES)) as net, deadline.until(102):
+        _fails_with(deadline.AttemptTimeout, lambda: config.ollama_models_off_gpu("gemma3:4b"))
+    assert net.now[0] == 102
+
+
+def test_answers_past_the_attempt_deadline_still_asks_with_its_three_seconds():
+    from agent_loop import deadline, server as server_mod
+    with _fake_net(_FakeNet()) as net, deadline.until(90):
+        assert server_mod.answers("http://127.0.0.1:1/v1") is True
+    assert net.calls[0] == ("connect", 3), net.calls
+
+
+_FEED = b'<feed xmlns="http://www.w3.org/2005/Atom"><entry><id>http://arxiv.org/abs/1v1</id></entry></feed>'
+_SLOW = [(19, b" ")] * 12  # each piece inside the 20 s step
+
+
+@contextlib.contextmanager
+def _fake_arxiv(addresses=("127.0.0.1",), **kwargs):
+    """_fake_net serving an arXiv feed, with no proxy in the environment."""
+    kwargs.setdefault("body", [(0, _FEED)])
+    with mock.patch.dict(os.environ):
+        for name in (*_NO_PROXY_ENV, "NO_PROXY", "no_proxy"):
+            os.environ.pop(name, None)
+        with _fake_net(_FakeNet(**kwargs), addresses) as net:
+            yield net
+
+
+def _fetch():
+    return [p["id"] for p in research.fetch_papers("q", 1)]
+
+
+def test_an_arxiv_fetch_passes_with_and_without_an_attempt_and_each_gets_a_fresh_total():
+    from agent_loop import deadline
+    third = len(_FEED) // 3
+    body = [(19, _FEED[:third]), (19, _FEED[third:2 * third]), (19, _FEED[2 * third:])]
+    for at in (None, 1000):
+        with _fake_arxiv(body=body) as net, deadline.until(at):
+            assert _fetch() == ["1"] and _fetch() == ["1"]
+        assert net.now[0] == 214, net.calls
+
+
+def test_an_arxiv_reply_in_pieces_ends_at_the_total_limit_with_an_httpx_timeout():
+    import httpx
+    from agent_loop import deadline
+    head = [(19, bytes([b])) for b in b"HTTP/1.1 200 OK\r\n\r\n"]
+    # no attempt, a longer one, and one with less than a step left but more than the total
+    for at in (None, 1000, 170):
+        for kwargs in ({"body": _SLOW}, {"head": head}):
+            with _fake_arxiv(**kwargs) as net, deadline.until(at):
+                _fails_with(httpx.ReadTimeout, _fetch)
+            assert net.now[0] == 160, (at, net.calls)
+
+
+def test_an_arxiv_redirect_does_not_restart_the_total_limit():
+    import httpx
+    moved = b"HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 0\r\n\r\n"
+
+    class Redirecting(_FakeNet):
+        def write(self, buffer, timeout=None):
+            super().write(buffer, timeout)
+            if buffer.startswith(b"GET /next"):
+                self.pending = [(0, b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n"), *_SLOW]
+    with _fake_arxiv(), _fake_net(Redirecting(head=[(19, moved)], body=[])) as net:
+        _fails_with(httpx.ReadTimeout, _fetch)
+    assert net.now[0] == 160, net.calls
+
+
+def test_an_arxiv_fetch_through_a_proxy_ends_at_the_total_limit():
+    import httpx
+    with _fake_arxiv(body=_SLOW) as net, mock.patch.object(research, "ARXIV_API", "http://arxiv.example/q"):
+        os.environ["HTTP_PROXY"] = "http://10.9.9.9:3128"
+        _fails_with(httpx.ReadTimeout, _fetch)
+    assert net.now[0] == 160 and net.hosts == ["10.9.9.9"], (net.hosts, net.calls)
+
+
+def test_an_arxiv_connect_or_reply_cut_by_the_attempt_is_an_attempt_timeout():
+    from agent_loop import deadline
+    for kwargs in ({"body": _SLOW}, {"connects": {"127.0.0.1": (50, None)}}):
+        with _fake_arxiv(**kwargs) as net, deadline.until(110):
+            _fails_with(deadline.AttemptTimeout, _fetch)
+        assert net.now[0] == 110, net.calls
+
+
+def test_an_arxiv_connect_gives_each_silent_address_at_most_the_step_timeout():
+    import httpx
+    two = ("::1", "127.0.0.1")
+    with _fake_arxiv(two, connects={a: (99, None) for a in two}) as net:
+        _fails_with(httpx.ConnectTimeout, _fetch)
+    assert net.calls == [("connect", 20), ("connect", 20)], net.calls
+
+
+def test_an_arxiv_name_lookup_is_bounded_by_the_step_and_by_the_attempt():
+    import httpx
+    from agent_loop import deadline
+    waits = []
+
+    class Hung:
+        def __init__(self, **kwargs):
+            pass
+
+        def start(self):
+            pass
+
+        def join(self, wait):
+            waits.append(wait)
+
+        def is_alive(self):
+            return True
+    for at, error, want in ((None, httpx.ConnectTimeout, [20]), (1000, httpx.ConnectTimeout, [20]),
+                            (110, deadline.AttemptTimeout, [10]), (120, deadline.AttemptTimeout, [20]),
+                            (90, deadline.AttemptTimeout, [])):
+        waits.clear()
+        with _fake_arxiv() as net, mock.patch.object(deadline.threading, "Thread", Hung), deadline.until(at):
+            _fails_with(error, _fetch)
+        assert waits == want and net.calls == [], (at, waits, net.calls)
+
 
 def test_the_port_check_gets_at_most_the_time_left_and_its_own_second_past_the_deadline():
     import socket
@@ -10990,6 +11406,474 @@ def test_an_attempt_cut_or_broken_in_its_escalation_call_still_counts_as_escalat
         with mock.patch.object(deadline, "_clock", lambda: now[0]), mock.patch.object(evals, "run", fake_run):
             r = evals.run_attempt("t", spec, 1, "stamp", pathlib.Path(tempfile.mkdtemp(dir=_SCRATCH)), None, deadline_at=50)
         assert (r["result"], r["escalated"], r["laps"], r["total_tokens"]) == (want, True, 2, 2), r
+
+
+def _tls_in_tls(now, shake=0, reads=0, writes=0, step=1.0):
+    """(backend, socket, context) of an arXiv connection through an https proxy, total limit far off. The first
+    start_tls (to the proxy) turns the plain socket into `socket`; the next is TLS on top of TLS. Each recv and
+    sendall takes `step` seconds on the fake clock; the handshake and one read need `shake` and `reads` pieces,
+    a write takes one call for each of `writes` bytes."""
+    import httpx, socket, ssl
+    from httpcore._backends.sync import SyncStream
+    from agent_loop import deadline
+
+    class Sock(ssl.SSLSocket):
+        def __init__(self):
+            self.calls, self.given, self.closed = [], None, False
+
+        def settimeout(self, t):
+            assert t is None or 0 < t <= deadline._MAX_WAIT, t
+            self.given = t
+
+        def _take(self, name):
+            self.calls.append((name, self.given))
+            if self.given is not None and step > self.given:
+                now[0] += self.given
+                raise socket.timeout("timed out")
+            now[0] += step
+
+        def recv(self, n, flags=0):
+            self._take("recv")
+            return b"x"
+
+        def send(self, data, flags=0):
+            self._take("send")
+            return len(data)
+
+        def close(self):
+            self.closed = True
+
+    class Context:
+        def wrap_socket(self, plain, server_hostname=None):
+            return sock
+
+        def wrap_bio(self, incoming, outgoing, server_hostname=None):
+            left = {"shake": shake, "reads": reads}
+
+            def pieces(kind):
+                if left[kind]:
+                    left[kind] -= 1
+                    raise ssl.SSLWantReadError(ssl.SSL_ERROR_WANT_READ, "want read")
+
+            def read(n):
+                pieces("reads")
+                left["reads"] = reads
+                return b"data"
+
+            def write(data):
+                outgoing.write(b"y")
+                return 1
+
+            return SimpleNamespace(do_handshake=lambda: pieces("shake"), read=read, write=write)
+
+    sock = Sock()
+
+    class Backend:
+        def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+            return SyncStream(SimpleNamespace(settimeout=lambda t: None, close=sock.close))
+
+    transport = httpx.HTTPTransport(verify=deadline._ssl_context(), trust_env=False)
+    transport._pool._network_backend = Backend()
+    deadline.cut_sockets(transport)
+    limit = deadline._Limit()
+    limit.start(1000)
+    deadline.limit_sockets(transport, limit)
+    return transport._pool._network_backend, sock, Context()
+
+
+def _through_proxy(backend, context, seconds):
+    return backend.connect_tcp("127.0.0.1", 443, timeout=seconds).start_tls(context, "proxy", timeout=seconds)
+
+
+def _tls_step(step, seconds, now, total=None, **pieces):
+    """Run one `step` ("shake", "read" or "write") of 10 pieces with a timeout of `seconds`."""
+    backend, sock, context = _tls_in_tls(now, **{{"shake": "shake", "read": "reads", "write": "writes"}[step]: 10},
+                                         **pieces)
+    if total is not None:
+        backend._limit.start(total)
+    stream = _through_proxy(backend, context, seconds)
+    if step == "shake":
+        stream.start_tls(context, "h", timeout=seconds)
+    elif step == "read":
+        stream.start_tls(context, "h", timeout=seconds).read(100, timeout=seconds)
+    else:
+        stream.start_tls(context, "h", timeout=seconds).write(b"z" * 10, timeout=seconds)
+
+
+_TLS_STEPS = (("shake", "ConnectTimeout"), ("read", "ReadTimeout"), ("write", "WriteTimeout"))
+
+
+def test_one_timeout_covers_a_whole_tls_in_tls_handshake_read_or_write():
+    import httpcore
+    from agent_loop import deadline
+    for step, error in _TLS_STEPS:
+        for seconds, total in ((3, None), (20, 3)):  # the step's own timeout, then the fetch's total
+            now = [100.0]
+            with mock.patch.object(deadline, "_clock", lambda: now[0]):
+                _fails_with(getattr(httpcore, error), lambda: _tls_step(step, seconds, now, total))
+            assert now[0] == 103.0, (step, seconds, total, now)
+
+
+def test_a_tls_in_tls_step_that_outlasts_the_attempt_raises_attempt_timeout():
+    from agent_loop import deadline
+    for step, _ in _TLS_STEPS:
+        now = [100.0]
+        with mock.patch.object(deadline, "_clock", lambda: now[0]), deadline.until(102):
+            _fails_with(deadline.AttemptTimeout, lambda: _tls_step(step, 20, now))
+        assert now[0] == 102.0, (step, now)
+
+
+def test_each_later_tls_in_tls_read_and_write_gets_a_fresh_timeout():
+    from agent_loop import deadline
+    now = [100.0]
+    with mock.patch.object(deadline, "_clock", lambda: now[0]):
+        backend, sock, context = _tls_in_tls(now, reads=2, writes=2)
+        stream = _through_proxy(backend, context, 3).start_tls(context, "h", timeout=3)
+        for _ in range(3):
+            assert stream.read(100, timeout=3) == b"data"
+            stream.write(b"zz", timeout=3)
+    assert now[0] == 112.0 and not sock.closed, (now, sock.calls)
+
+
+def test_a_failed_tls_in_tls_handshake_closes_the_socket():
+    import httpcore, ssl
+    from agent_loop import deadline
+    other = ValueError("no OSError")
+
+    def failing(error):
+        def handshake():
+            raise error
+        return SimpleNamespace(wrap_bio=lambda *a, **k: SimpleNamespace(do_handshake=handshake))
+
+    for name, error, want in (("timeout", None, httpcore.ConnectTimeout),
+                              ("TLS error", ssl.SSLError("bad record"), httpcore.ConnectError),
+                              ("no OSError", other, ValueError)):
+        now = [100.0]
+        with mock.patch.object(deadline, "_clock", lambda: now[0]):
+            backend, sock, context = _tls_in_tls(now, shake=10)
+            stream = _through_proxy(backend, context, 3)
+            if error is not None:
+                context = failing(error)
+            try:
+                stream.start_tls(context, "h", timeout=3)
+            except Exception as exc:
+                assert type(exc) is want, (name, exc)
+                assert error is not other or exc is other, (name, exc)
+            else:
+                raise AssertionError(f"{name}: the handshake did not fail")
+        assert sock.closed, name
+
+
+def test_the_tls_in_tls_socket_is_not_called_with_no_time_left_and_never_waits_too_long():
+    import socket
+    from agent_loop import deadline
+    now = [100.0]
+    calls = []
+    real = SimpleNamespace(settimeout=lambda t: calls.append(("settimeout", t)), recv=lambda n: b"r",
+                           send=lambda data: calls.append(("send", bytes(data))) or len(data), fileno=lambda: 7)
+    with mock.patch.object(deadline, "_clock", lambda: now[0]):
+        sock = deadline._TimedSocket(real)
+        for late in (1, 2):  # exactly at the end, then past it
+            sock.settimeout(1)
+            now[0] += late
+            _fails_with(socket.timeout, lambda: sock.recv(1))
+            _fails_with(socket.timeout, lambda: sock.sendall(b"a"))
+        sock.sendall(b"")  # nothing to send: what was already read is not thrown away
+        assert calls == [], calls
+        sock.settimeout(None)
+        sock.sendall(b"a")
+        sock.settimeout(deadline._MAX_WAIT * 2)
+        assert sock.recv(1) == b"r" and sock.fileno() == 7
+    assert calls == [("settimeout", None), ("send", b"a"), ("settimeout", deadline._MAX_WAIT)], calls
+
+
+def test_plain_and_single_tls_streams_keep_their_timeouts():
+    import httpx, socket
+    from httpcore._backends.sync import SyncStream
+    from agent_loop import deadline
+    seen = []
+
+    def sock(name):
+        return SimpleNamespace(settimeout=lambda t: seen.append((name, t)), recv=lambda n: b"r",
+                               close=lambda: None)
+
+    plain, wrapped = sock("plain"), sock("tls")
+
+    class Context:
+        def wrap_socket(self, given, server_hostname=None):
+            assert given is plain
+            return wrapped
+
+    class Backend:
+        def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+            return SyncStream(plain)
+
+    transport = httpx.HTTPTransport(verify=deadline._ssl_context(), trust_env=False)
+    transport._pool._network_backend = Backend()
+    deadline.cut_sockets(transport)
+    with mock.patch.object(deadline, "_clock", lambda: 100.0):  # a read sets the time left, on this clock
+        stream = transport._pool._network_backend.connect_tcp("h", 1, timeout=9)
+        assert stream.read(1, timeout=5) == b"r"
+        assert stream.start_tls(Context(), "h", timeout=6).read(1, timeout=7) == b"r"
+    assert seen == [("plain", 5), ("plain", 6), ("tls", 7)], seen
+
+
+def test_cut_sockets_fails_loudly_without_httpcores_tls_in_tls_stream():
+    import httpx
+    from httpcore._backends import sync
+    from agent_loop import deadline
+    transport = httpx.HTTPTransport(verify=deadline._ssl_context(), trust_env=False)
+    with mock.patch.dict(sync.__dict__):
+        del sync.__dict__["TLSinTLSStream"]
+        _fails_with(ImportError, lambda: deadline.cut_sockets(transport))
+
+
+def test_the_limit_and_deadline_transports_take_no_certificates_from_the_environment():
+    """Fails on trust_env=True: httpx then loads SSL_CERT_FILE as the context is built."""
+    from agent_loop import deadline
+    missing = os.path.join(os.path.dirname(os.path.abspath(__file__)), "no-such-cert.pem")
+    for name, make in (("limit", deadline.LimitTransport), ("deadline", deadline.DeadlineTransport)):
+        deadline._ssl_context.cache_clear()  # a context built earlier would hide what this one reads
+        with mock.patch.dict(os.environ, {"SSL_CERT_FILE": missing}):
+            try:
+                make().close()
+            except OSError as exc:
+                raise AssertionError(f"{name}: read SSL_CERT_FILE") from exc
+
+
+def test_all_transports_share_one_ssl_context_that_checks_certificates():
+    import ssl
+    from agent_loop import deadline
+    deadline._ssl_context.cache_clear()
+    real, built = ssl.create_default_context, []
+
+    def create(*args, **kwargs):
+        built.append(real(*args, **kwargs))
+        return built[-1]
+    with mock.patch.object(ssl, "create_default_context", create):
+        transports = [make() for make in (deadline.LimitTransport, deadline.DeadlineTransport) * 3]
+    assert len(built) == 1, len(built)
+    used = [getattr(t, "_inner", t)._pool._ssl_context for t in transports]
+    assert all(context is built[0] for context in used), used
+    assert built[0].verify_mode == ssl.CERT_REQUIRED and built[0].check_hostname is True
+
+
+def test_importing_the_deadline_module_builds_no_ssl_context():
+    code = ("import ssl\n"
+            "def refuse(*args, **kwargs): raise SystemExit('a context was built at import')\n"
+            "ssl.create_default_context = refuse\n"
+            "import agent_loop.deadline\n")
+    done = subprocess.run([sys.executable, "-c", code], cwd=os.path.dirname(os.path.abspath(__file__)),
+                          capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr
+
+
+def test_a_network_error_at_the_deadline_is_an_attempt_timeout():
+    """With no time left ssl raises SSLWantReadError, an OSError, which httpcore maps to a network error."""
+    import httpcore
+    from agent_loop import deadline
+    now = [100.0]
+
+    def fail(error, at):
+        now[0] = at
+        raise error("The operation did not complete (read)")
+
+    for name, error in (("connect", httpcore.ConnectError), ("read", httpcore.ReadError),
+                        ("write", httpcore.WriteError)):
+        for at, want in ((102.0, deadline.AttemptTimeout), (101.0, error)):
+            now[0] = 100.0
+            stream = deadline._DeadlineStreamOfSocket(SimpleNamespace(
+                read=lambda n, timeout=None: fail(error, at), write=lambda b, timeout=None: fail(error, at)))
+            backend = deadline._DeadlineBackend(SimpleNamespace(connect_tcp=lambda *a, **k: fail(error, at)))
+            call = {"connect": lambda: backend.connect_tcp("h", 1, timeout=60),
+                    "read": lambda: stream.read(1, timeout=60),
+                    "write": lambda: stream.write(b"x", timeout=60)}[name]
+            with mock.patch.object(deadline, "_clock", lambda: now[0]), deadline.until(102):
+                _fails_with(want, call)
+
+
+_WRITE_KINDS = ("plain", "single TLS", "TLS in TLS")
+
+
+def _slow_writer(kind, now, seconds):
+    """(stream, socket) of a `kind` of connection whose socket takes 2 bytes a second on the fake clock; like a
+    real one, its sendall gives each send the whole timeout. `kind` "LimitTransport" is a plain one of its."""
+    import httpx, socket, ssl
+    from httpcore._backends.sync import SyncStream
+    from httpcore._sync import connection_pool
+    from agent_loop import deadline
+
+    class Sock(ssl.SSLSocket):
+        def __init__(self):
+            self.sent, self.given = b"", None
+
+        def settimeout(self, t):
+            self.given = t
+
+        def send(self, data, flags=0):
+            if self.given is not None and self.given < 1:
+                now[0] += self.given
+                raise socket.timeout("timed out")
+            now[0] += 1
+            self.sent += bytes(data[:2])
+            return len(data[:2])
+
+        def sendall(self, data, flags=0):
+            while data:
+                data = data[self.send(data):]
+
+    sock = Sock()
+    context = SimpleNamespace(
+        wrap_socket=lambda plain, server_hostname=None: sock,
+        wrap_bio=lambda incoming, outgoing, server_hostname=None: SimpleNamespace(
+            do_handshake=lambda: None, write=outgoing.write))
+    first = SimpleNamespace(settimeout=lambda t: None) if kind == "single TLS" else sock
+    net = SimpleNamespace(connect_tcp=lambda *a, **k: SyncStream(first))
+    with mock.patch.object(connection_pool, "SyncBackend", lambda: net):
+        if kind == "LimitTransport":
+            transport = deadline.LimitTransport()
+            transport._limit.start(1000)
+        else:
+            transport = httpx.HTTPTransport(verify=deadline._ssl_context(), trust_env=False)
+            deadline.cut_sockets(transport)
+            limit = deadline._Limit()
+            limit.start(1000)
+            deadline.limit_sockets(transport, limit)
+    stream = transport._pool._network_backend.connect_tcp("127.0.0.1", 443, timeout=seconds)
+    if kind in ("single TLS", "TLS in TLS"):
+        stream = stream.start_tls(context, "h", timeout=seconds)
+    return stream, sock
+
+
+def test_one_timeout_covers_a_whole_write_however_few_bytes_each_send_takes():
+    import httpcore
+    from agent_loop import deadline
+    for kind in (*_WRITE_KINDS, "LimitTransport"):
+        for seconds, sent in ((3, b"abcdef"), (9, b"abcdefghij")):
+            now = [100.0]
+            with mock.patch.object(deadline, "_clock", lambda: now[0]):
+                stream, sock = _slow_writer(kind, now, seconds)
+                write = lambda: stream.write(b"abcdefghij", timeout=seconds)
+                if seconds == 3:
+                    _fails_with(httpcore.WriteTimeout, write)
+                else:
+                    write()
+            assert sock.sent == sent and now[0] == 100.0 + len(sent) / 2, (kind, seconds, sock.sent, now)
+
+
+def test_a_write_in_small_sends_that_outlasts_the_attempt_raises_attempt_timeout():
+    from agent_loop import deadline
+    for kind in _WRITE_KINDS:
+        now = [100.0]
+        with mock.patch.object(deadline, "_clock", lambda: now[0]), deadline.until(102):
+            stream, sock = _slow_writer(kind, now, 20)
+            _fails_with(deadline.AttemptTimeout, lambda: stream.write(b"abcdefghij", timeout=20))
+        assert sock.sent == b"abcd" and now[0] == 102.0, (kind, sock.sent, now)
+
+
+def test_each_limited_transport_wraps_its_sockets_once():
+    from agent_loop import deadline, research
+
+    def wrappers(transport):
+        layer, count = transport._pool._network_backend, 0
+        while layer is not None:
+            count += isinstance(layer, deadline._WholeStepBackend)
+            layer = getattr(layer, "_inner", None)
+        return count
+
+    with mock.patch.dict(os.environ):
+        for name in _NO_PROXY_ENV:
+            os.environ.pop(name, None)
+        os.environ["HTTPS_PROXY"] = "http://127.0.0.1:9"
+        with research._client() as client:
+            transports = [t for t in (client._transport, *client._mounts.values()) if t is not None]
+            assert len(transports) > 1 and [wrappers(t) for t in transports] == [1] * len(transports)
+    assert wrappers(deadline.LimitTransport()) == 1
+
+
+def test_a_tls_socket_with_no_time_left_wants_more_and_that_is_a_timeout():
+    """ssl then raises SSLWantReadError or SSLWantWriteError, and httpcore swallows the WriteError it maps those to."""
+    import httpcore, httpx, ssl
+    from httpcore._backends.sync import SyncStream
+    from agent_loop import deadline
+    want_read, want_write = ssl.SSLWantReadError(2, "want read"), ssl.SSLWantWriteError(3, "want write")
+    other, bad_tls = OSError("reset"), ssl.SSLError(1, "bad record mac")
+
+    def stream_of(kind, raised, closed):
+        """(stream, context): connected and through its handshake, or for "first handshake" not yet through it."""
+        class Sock(ssl.SSLSocket):
+            def __init__(self):
+                pass
+
+            def settimeout(self, t):
+                pass
+
+            def send(self, data, flags=0):
+                raise raised
+
+            def recv(self, n, flags=0):
+                raise raised
+
+            def close(self):
+                pass
+
+        def wrap_bio(incoming, outgoing, server_hostname=None):
+            def read(n):
+                raise ssl.SSLWantReadError(ssl.SSL_ERROR_WANT_READ, "want read")
+
+            return SimpleNamespace(do_handshake=lambda: None, read=read, write=outgoing.write)
+
+        sock = Sock()
+        def wrap_socket(plain, server_hostname=None):
+            if kind == "first handshake":
+                raise raised
+            return sock
+
+        context = SimpleNamespace(wrap_socket=wrap_socket, wrap_bio=wrap_bio)
+        first = sock
+        if kind != "TLS in TLS":
+            first = SimpleNamespace(settimeout=lambda t: None, close=lambda: closed.append(True))
+        transport = httpx.HTTPTransport(verify=deadline._ssl_context(), trust_env=False)
+        transport._pool._network_backend = SimpleNamespace(connect_tcp=lambda *a, **k: SyncStream(first))
+        deadline.cut_sockets(transport)
+        stream = transport._pool._network_backend.connect_tcp("127.0.0.1", 443, timeout=3)
+        if kind != "first handshake":
+            stream = stream.start_tls(context, "h", timeout=3)
+        return stream, context
+
+    write = lambda stream, context: stream.write(b"abc", timeout=3)
+    read = lambda stream, context: stream.read(10, timeout=3)
+    shake = lambda stream, context: stream.start_tls(context, "h", timeout=3)
+    for name, kind, call, raised, want in (
+            ("write, want write", "single TLS", write, want_write, httpcore.WriteTimeout),
+            ("write, want read", "single TLS", write, want_read, httpcore.WriteTimeout),
+            ("write, other", "single TLS", write, other, httpcore.WriteError),
+            ("write, bad TLS", "single TLS", write, bad_tls, httpcore.WriteError),
+            ("tunnel write, want write", "TLS in TLS", write, want_write, httpcore.WriteTimeout),
+            ("tunnel write, want read", "TLS in TLS", write, want_read, httpcore.WriteTimeout),
+            ("tunnel write, other", "TLS in TLS", write, other, httpcore.WriteError),
+            ("tunnel write, bad TLS", "TLS in TLS", write, bad_tls, httpcore.WriteError),
+            ("tunnel read, want read", "TLS in TLS", read, want_read, httpcore.ReadTimeout),
+            ("tunnel read, want write", "TLS in TLS", read, want_write, httpcore.ReadTimeout),
+            ("tunnel read, other", "TLS in TLS", read, other, httpcore.ReadError),
+            ("tunnel read, bad TLS", "TLS in TLS", read, bad_tls, httpcore.ReadError),
+            ("read, want read", "single TLS", read, want_read, httpcore.ReadTimeout),
+            ("read, want write", "single TLS", read, want_write, httpcore.ReadTimeout),
+            ("read, other", "single TLS", read, other, httpcore.ReadError),
+            ("read, bad TLS", "single TLS", read, bad_tls, httpcore.ReadError),
+            ("handshake, want read", "first handshake", shake, want_read, httpcore.ConnectTimeout),
+            ("handshake, want write", "first handshake", shake, want_write, httpcore.ConnectTimeout),
+            ("handshake, other", "first handshake", shake, other, httpcore.ConnectError),
+            ("handshake, bad TLS", "first handshake", shake, bad_tls, httpcore.ConnectError)):
+        closed = []
+        stream, context = stream_of(kind, raised, closed)
+        try:
+            call(stream, context)
+        except Exception as exc:
+            assert type(exc) is want, (name, exc)
+        else:
+            raise AssertionError(f"{name}: nothing was raised")
+        assert closed or kind != "first handshake", name
 
 
 if __name__ == "__main__":
