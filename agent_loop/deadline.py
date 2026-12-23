@@ -1,7 +1,9 @@
 """The deadline of the eval attempt in progress: every wait inside an attempt is cut at it."""
 
 import contextlib
+import ipaddress
 import socket
+import ssl
 import threading
 import time
 
@@ -178,7 +180,8 @@ def _cut(call, timeout: float | None):
     """call(timeout) with `timeout` lowered to the time left now, never past _MAX_WAIT; AttemptTimeout when
     none is left, or when the call times out on the lowered value (a socket can time out a moment before
     the clock reaches the deadline); a call cut to _MAX_WAIT keeps its plain timeout, since that value
-    is not the time left."""
+    is not the time left. A network error from a call given the time left is AttemptTimeout too once the deadline
+    has passed: the time is spent, whatever the socket reported."""
     left = remaining()
     if left is not None and left <= 0:
         raise AttemptTimeout("the attempt ran past its deadline")
@@ -191,6 +194,10 @@ def _cut(call, timeout: float | None):
     try:
         return call(left)
     except httpcore.TimeoutException as exc:
+        raise AttemptTimeout("the attempt ran past its deadline during a request") from exc
+    except httpcore.NetworkError as exc:
+        if not expired():
+            raise
         raise AttemptTimeout("the attempt ran past its deadline during a request") from exc
 
 
@@ -217,10 +224,9 @@ class _DeadlineStreamOfSocket:
         return self._inner.get_extra_info(info)
 
 
-def _look_up(host, port) -> list[str]:
-    """Resolve `host` in a background thread so the wait stops at the deadline, and return its addresses
-    in order, each once."""
-    check()
+def _resolve(host, port, wait) -> "list[str] | None":
+    """The addresses of `host` in order, each once, looked up in a background thread; None when the lookup
+    is still running after `wait` seconds."""
     box = {}
 
     def run():
@@ -231,9 +237,9 @@ def _look_up(host, port) -> list[str]:
 
     thread = threading.Thread(target=run, daemon=True)
     thread.start()
-    thread.join(min(remaining(), _MAX_WAIT))
+    thread.join(wait)
     if thread.is_alive():
-        raise AttemptTimeout("the attempt ran past its deadline during the name lookup")
+        return None
     if "exc" in box:
         exc = box["exc"]
         if isinstance(exc, OSError):
@@ -250,25 +256,10 @@ def _look_up(host, port) -> list[str]:
 class _DeadlineBackend:
     """An httpcore network backend whose every connect and socket call gets at most the time left."""
 
-    def __init__(self, inner, look_up_names=False):
+    def __init__(self, inner):
         self._inner = inner
-        self._look_up_names = look_up_names
 
     def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
-        if self._look_up_names and remaining() is not None:
-            last = None
-            for address in _look_up(host, port):
-                try:
-                    return _DeadlineStreamOfSocket(
-                        _cut(lambda t: self._inner.connect_tcp(address, port, timeout=t,
-                                                               local_address=local_address,
-                                                               socket_options=socket_options), timeout))
-                # a timed-out address moves on, as on main; AttemptTimeout (the time left ran out) still ends the loop
-                except (httpcore.ConnectError, httpcore.ConnectTimeout) as exc:
-                    last = exc
-            if last is None:
-                raise httpcore.ConnectError(f"no address found for {host}")
-            raise last
         return _DeadlineStreamOfSocket(
             _cut(lambda t: self._inner.connect_tcp(host, port, timeout=t, local_address=local_address,
                                                    socket_options=socket_options), timeout))
@@ -281,12 +272,134 @@ class _DeadlineBackend:
         self._inner.sleep(seconds)
 
 
-def cut_sockets(transport: httpx.HTTPTransport, look_up_names: bool = False) -> None:
+@contextlib.contextmanager
+def _spent_as_timeout():
+    """A TLS socket with a timeout raises SSLWantReadError or SSLWantWriteError only when its time is spent. They
+    are OSErrors, so httpcore would report a network error, and it swallows a WriteError and reads the reply."""
+    try:
+        yield
+    except (ssl.SSLWantReadError, ssl.SSLWantWriteError) as exc:
+        raise socket.timeout("timed out") from exc
+
+
+class _TimedSocket:
+    """A socket whose settimeout(t) holds for all the recv and send calls after it together, not for each.
+    Its send and sendall both send everything. Everything else goes to the real socket."""
+
+    def __init__(self, sock):
+        self._sock = sock
+        self._end = None
+
+    def settimeout(self, timeout):
+        self._end = None if timeout is None else _clock() + timeout
+
+    def _arm(self):
+        """Give the real socket the time left; socket.timeout when there is none, without calling it."""
+        left = None if self._end is None else self._end - _clock()
+        if left is not None and left <= 0:
+            raise socket.timeout("timed out")
+        self._sock.settimeout(None if left is None else min(left, _MAX_WAIT))
+
+    def recv(self, max_bytes):
+        self._arm()
+        with _spent_as_timeout():
+            return self._sock.recv(max_bytes)
+
+    def sendall(self, data):
+        # one send at a time, each given the time left; httpcore also sends nothing, after a call that has its result
+        view = memoryview(data)
+        while view:
+            self._arm()
+            with _spent_as_timeout():
+                view = view[self._sock.send(view):]
+
+    def send(self, data):
+        self.sendall(data)
+        return len(data)
+
+    def __getattr__(self, name):
+        return getattr(self._sock, name)
+
+
+class _WholeStepStream:
+    """A network stream whose timeout covers a step as a whole where httpcore gives it to each socket call of a loop:
+    every write, and the handshake, reads and writes of TLS on top of TLS (https through an https proxy). Every
+    step also ends in a timeout, not a network error, when ssl gives up with no time left, plain reads and the
+    first handshake included."""
+
+    def __init__(self, inner, plain, tls_in_tls):
+        self._inner = inner
+        self._plain = plain  # httpcore's SyncStream
+        self._tls_in_tls = tls_in_tls
+
+    def read(self, max_bytes, timeout=None):
+        sock = self._inner.get_extra_info("socket")
+        if sock is None:
+            return self._inner.read(max_bytes, timeout=timeout)
+        return self._plain(_TimedSocket(sock)).read(max_bytes, timeout=timeout)  # ssl giving up is a ReadTimeout
+
+    def write(self, buffer, timeout=None):
+        sock = self._inner.get_extra_info("socket")
+        if sock is None:
+            return self._inner.write(buffer, timeout=timeout)
+        return self._plain(_TimedSocket(sock)).write(buffer, timeout=timeout)  # httpcore's error mapping
+
+    def close(self):
+        self._inner.close()
+
+    def start_tls(self, ssl_context, server_hostname=None, timeout=None):
+        sock = self._inner.get_extra_info("socket")
+        if not isinstance(sock, ssl.SSLSocket):
+            try:
+                stream = self._inner.start_tls(ssl_context, server_hostname, timeout=timeout)
+            except httpcore.ConnectError as exc:  # no socket of ours in this handshake: undo httpcore's mapping
+                if not isinstance(exc.__cause__, (ssl.SSLWantReadError, ssl.SSLWantWriteError)):
+                    raise
+                raise httpcore.ConnectTimeout("timed out") from exc
+            return _WholeStepStream(stream, self._plain, self._tls_in_tls)
+        try:  # as httpcore's SyncStream.start_tls, with the socket wrapped
+            return self._tls_in_tls(_TimedSocket(sock), ssl_context, server_hostname, timeout)
+        except socket.timeout as exc:
+            self.close()
+            raise httpcore.ConnectTimeout(exc) from exc
+        except OSError as exc:
+            self.close()
+            raise httpcore.ConnectError(exc) from exc
+        except BaseException:
+            self.close()
+            raise
+
+    def get_extra_info(self, info):
+        return self._inner.get_extra_info(info)
+
+
+class _WholeStepBackend:
+    """The innermost wrapper of an httpcore backend: its streams are _WholeStepStreams."""
+
+    def __init__(self, inner):
+        from httpcore._backends.sync import SyncStream, TLSinTLSStream  # private: ImportError rather than no limit
+        self._inner = inner
+        self._plain, self._tls_in_tls = SyncStream, TLSinTLSStream
+
+    def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+        return _WholeStepStream(self._inner.connect_tcp(host, port, timeout=timeout, local_address=local_address,
+                                                        socket_options=socket_options), self._plain, self._tls_in_tls)
+
+    def connect_unix_socket(self, path, timeout=None, socket_options=None):
+        return _WholeStepStream(
+            self._inner.connect_unix_socket(path, timeout=timeout, socket_options=socket_options),
+            self._plain, self._tls_in_tls)
+
+    def sleep(self, seconds):
+        self._inner.sleep(seconds)
+
+
+def cut_sockets(transport: httpx.HTTPTransport) -> None:
     """Cut every later socket call of `transport` at the deadline, not only the request's timeouts (httpcore reads
-    the "read" timeout once per body). With `look_up_names` the name lookup stops at the deadline too. The pool's
-    backend is private: if it is missing, this raises AttributeError rather than let requests run with no limit."""
+    the "read" timeout once per body). The pool's backend is private: if it is missing, this raises
+    AttributeError rather than let requests run with no limit."""
     pool = transport._pool
-    pool._network_backend = _DeadlineBackend(pool._network_backend, look_up_names)
+    pool._network_backend = _DeadlineBackend(_WholeStepBackend(pool._network_backend))
 
 
 class DeadlineTransport(httpx.BaseTransport):
@@ -323,3 +436,129 @@ class DeadlineTransport(httpx.BaseTransport):
 
     def close(self):
         self._inner.close()
+
+
+class _Limit:
+    """One end time for everything a short request does, on `_clock()`."""
+
+    def __init__(self):
+        self._end = float("inf")
+
+    def start(self, seconds: float | None) -> None:
+        self._end = float("inf") if seconds is None else _clock() + seconds
+
+    def left(self) -> float:
+        return self._end - _clock()
+
+    def cut(self, timeout: float | None, error) -> float:
+        """`timeout`, cut to the time left and to _MAX_WAIT; raises `error` when that leaves nothing, so that no
+        socket is given a timeout of 0, which would make it non-blocking."""
+        left = self.left()
+        wait = min(left if timeout is None else min(timeout, left), _MAX_WAIT)
+        if wait <= 0:
+            raise error("the request ran past its total time limit")
+        return wait
+
+
+class _LimitStream:
+    """A network stream whose every read, write and TLS start gets at most what is left of the limit."""
+
+    def __init__(self, inner, limit: _Limit):
+        self._inner = inner
+        self._limit = limit
+
+    def read(self, max_bytes, timeout=None):
+        return self._inner.read(max_bytes, timeout=self._limit.cut(timeout, httpcore.ReadTimeout))
+
+    def write(self, buffer, timeout=None):
+        return self._inner.write(buffer, timeout=self._limit.cut(timeout, httpcore.WriteTimeout))
+
+    def close(self):
+        self._inner.close()
+
+    def start_tls(self, ssl_context, server_hostname=None, timeout=None):
+        wait = self._limit.cut(timeout, httpcore.ConnectTimeout)
+        return _LimitStream(self._inner.start_tls(ssl_context, server_hostname, timeout=wait), self._limit)
+
+    def get_extra_info(self, info):
+        return self._inner.get_extra_info(info)
+
+
+class _LimitBackend:
+    """An httpcore network backend whose name lookup, connects and socket calls together end within the limit."""
+
+    def __init__(self, inner, limit: _Limit, look_up=_resolve):
+        self._inner = inner
+        self._limit = limit
+        self._look_up = look_up  # as _resolve: (host, port, wait) -> addresses, or None when still running
+
+    def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+        def connect(address, sharing=1):
+            """Connect to `address`, which shares the time left equally with the `sharing - 1` not yet tried."""
+            share = self._limit.left() / sharing
+            wait = self._limit.cut(share if timeout is None else min(timeout, share), httpcore.ConnectTimeout)
+            stream = self._inner.connect_tcp(address, port, timeout=wait, local_address=local_address,
+                                             socket_options=socket_options)
+            return _LimitStream(stream, self._limit)
+
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            pass
+        else:
+            return connect(host)
+        # A name: socket.create_connection would give each of its addresses the whole timeout.
+        addresses = self._look_up(host, port, self._limit.cut(timeout, httpcore.ConnectTimeout))
+        if addresses is None:
+            raise httpcore.ConnectTimeout("the name lookup ran past the request's time limit")
+        last = httpcore.ConnectError(f"no address found for {host}")
+        for tried, address in enumerate(addresses):
+            try:
+                return connect(address, len(addresses) - tried)
+            except (httpcore.ConnectError, httpcore.ConnectTimeout) as exc:
+                last = exc
+        raise last
+
+    def connect_unix_socket(self, path, timeout=None, socket_options=None):
+        wait = self._limit.cut(timeout, httpcore.ConnectTimeout)
+        return _LimitStream(self._inner.connect_unix_socket(path, timeout=wait, socket_options=socket_options),
+                            self._limit)
+
+    def sleep(self, seconds):
+        self._inner.sleep(seconds)
+
+
+def look_up_within_the_attempt(host, port, wait) -> "list[str] | None":
+    """_resolve that also stops at the attempt's deadline, raising AttemptTimeout when that is what ended it."""
+    left = remaining()
+    if left is None:
+        return _resolve(host, port, wait)
+    check()
+    addresses = _resolve(host, port, min(wait, left))
+    if addresses is None and left <= wait:
+        raise AttemptTimeout("the attempt ran past its deadline during the name lookup")
+    return addresses
+
+
+def limit_sockets(transport: httpx.HTTPTransport, limit: _Limit, look_up=_resolve) -> None:
+    """Put every later name lookup and socket call of `transport` under `limit`, around any wrapper already there.
+    The pool's backend is private: if it is missing, this raises AttributeError."""
+    pool = transport._pool
+    pool._network_backend = _LimitBackend(pool._network_backend, limit, look_up)
+
+
+class LimitTransport(httpx.HTTPTransport):
+    """An httpx transport for short local requests: a request's timeout holds for all of it, from the name lookup
+    to the last read of the body, not for each step. One request at a time. It does not read the attempt's
+    deadline: the caller passes a timeout already cut to it. Nothing is taken from the environment."""
+
+    def __init__(self):
+        super().__init__(trust_env=False)
+        self._limit = _Limit()
+        # not in limit_sockets: a transport that went through cut_sockets has this wrapper already
+        self._pool._network_backend = _WholeStepBackend(self._pool._network_backend)
+        limit_sockets(self, self._limit)
+
+    def handle_request(self, request):
+        self._limit.start(request.extensions.get("timeout", {}).get("read"))
+        return super().handle_request(request)

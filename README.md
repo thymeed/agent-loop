@@ -102,8 +102,8 @@ second one right before the launcher is reaped.
 
 Stopping the processes takes at most 20 s on every platform, `ps` calls included (each may take up to 10 s, cut to what is
 left of the 20 s, and none runs once they are spent; no pause runs past the 20 s); the wait until nothing listens at the
-address can add up to 10 s, plus its last port check of up to 1 s for each address the server's name has (`localhost`
-can have two). An eval attempt keeps 32 s back from its deadline (20 s, 10 s and 2 s for that last check) while a server
+address can add up to 10 s, plus its last port check of up to 1 s. An eval attempt keeps 32 s back from its deadline
+(20 s, 10 s, 1 s for that last check and 1 s to spare) while a server
 is up that the attempt started or, once the attempt escalates, that an earlier attempt started and the loop still tracks,
 so the stop fits inside the attempt's time limit (see "Time limits" under Evals).
 
@@ -428,8 +428,8 @@ harness checks first).
   stops at its next step. Cleanup that must finish is paid for inside the limit: 32 s are kept back
   from the attempt's deadline while an escalation server is up that the attempt started or, once the
   attempt escalates, that an earlier attempt started and the loop still tracks (the stop, 20 s at
-  most, the wait until nothing listens at its address, 10 s, and 2 s for its last port check, which
-  takes up to 1 s for each address the server's name has; see "Starting the server on demand"); the
+  most, the wait until nothing listens at its address, 10 s, its last port check, up to 1 s, and
+  1 s to spare; see "Starting the server on demand"); the
   server is not started when no more than that is left, and its readiness is not asked once the
   deadline with those 32 s held has arrived. While a test container runs, 22 s are kept back
   (`docker kill` and `docker rm -f`, 10 s each, the 1 s pause between them, and 1 s to spare; a test
@@ -437,14 +437,17 @@ harness checks first).
   earlier and the cleanup still ends by the limit. Work cut that way ends the attempt: when that
   earlier deadline has arrived by the time the cleanup begins, the time kept back is not given back
   and the attempt counts as `timeout`; work that ended before it keeps the time left, even when its
-  cleanup runs past that deadline. The timeouts of the short local checks are cut to the time left.
-  They hold for each step (connecting, each read), not for the whole check, so an answer that comes
-  in pieces can take longer: the `ollama_gpu_only` check after a call (5 s, skipped once the
-  deadline has passed), the Ollama unload before an `openai:` escalation (5 s, no request sent once
-  the deadline has passed), the check whether the escalation server answers (3 s) and the check that
-  nothing else listens at its address before it is started (1 s for each address the server's name
-  has). The `openai` client makes no retries of its own (`max_retries=0`), and the arXiv fetch looks
-  up the host's address in a background thread whose wait stops at the deadline, then tries each
+  cleanup runs past that deadline. The limits of the short local checks are cut to the time left.
+  Each holds for the whole request, not for each step (connecting, each read), so an answer that
+  comes in pieces cannot take longer: the `ollama_gpu_only` check after a call (5 s, skipped once the
+  deadline has passed), the Ollama unload before an `openai:` escalation (5 s for each request, none
+  sent once the deadline has passed), the check whether the escalation server answers (3 s) and the
+  check that nothing else listens at its address before it is started (1 s). The `openai` client
+  makes no retries of its own (`max_retries=0`). The arXiv fetch takes at most 60 s in all, redirects
+  included, also outside an attempt, and gives each connect, read and write at most 20 s (through a
+  SOCKS proxy, the proxy's own handshake only has the 60 s). It looks up the host's address in a
+  background thread whose wait stops at those 20 s, at the 60 s or at the attempt's deadline,
+  whichever comes first, then tries each
   address in turn, moving on from one that refuses or times out. Each attempt in which the loop
   started the escalation server records `server_start_seconds`, how long that start took (also one
   that failed), and before the first attempt `evals.py` warns when `escalation_server.ready_timeout`

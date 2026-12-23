@@ -265,7 +265,7 @@ def ollama_models_off_gpu(answered: str) -> list[str]:
     limit = deadline.quick(5)
     try:
         # trust_env=False: same reason as the ChatOllama client, no proxy from the environment.
-        with httpx.Client(trust_env=False, timeout=limit) as client:
+        with httpx.Client(transport=deadline.LimitTransport(), trust_env=False, timeout=limit) as client:
             models = client.get(f"{base}/api/ps").raise_for_status().json()["models"]
         off = [m["name"] for m in models if int(m["size_vram"]) < int(m["size"])]
         loaded = [_tagged(m["name"]) for m in models]
@@ -294,7 +294,7 @@ def unload_ollama_models() -> list[str]:
         if base is None:
             return unloaded
         # trust_env=False: same reason as the ChatOllama client, no proxy from the environment.
-        with httpx.Client(trust_env=False) as client:
+        with httpx.Client(transport=deadline.LimitTransport(), trust_env=False) as client:
             if deadline.expired():
                 return unloaded
             loaded = [m["name"] for m in client.get(f"{base}/api/ps", timeout=deadline.quick(5)).json().get("models", [])]
