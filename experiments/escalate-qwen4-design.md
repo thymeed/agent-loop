@@ -107,3 +107,78 @@ as wins. Reports go to `runs/evals/` with labels `escalate-qwen36` and `escalate
 - One machine, two runs one after the other: a drift between them (thermals, the GPU shared with other programs) is not
   controlled.
 - Four project tasks only. It says nothing about code or research tasks, which the same setting also controls.
+
+## Dated note, 2026-12-23: new decision rule, limits and warm-up (appended; nothing above is edited)
+Written before either run below. It replaces the parts of the design it names; the rest stands, the two models, the
+engine flags, the tasks and 20 attempts per task included.
+
+**Also replaced above.**
+- "Question": "clearly better" now means the 6 passes of the rule below.
+- "Arms" and "Limits": the escalation still has no output cap, but the attempt limit now cuts long reasoning.
+- "A freshly started engine per arm": the engine starts and stops at each escalation, not once per arm. The check of
+  each install's log stays.
+- "Tasks and sample": both commands also get `--attempt-limit 360 --run-limit 10`.
+- "Measures": the primary measure is the number of passes out of 80, not the paired interval.
+- "Limits": the roughly +10 points Qwen 4 needed no longer apply.
+- "Computing the numbers": a model's 80 attempts may come from several reports, not only one, and a report that fails
+  the config check does not mean the whole arm is run again (see "Errors and stopped runs" below).
+
+**Why.** The first control run (`escalate-qwen36-20261215-045518-b6a8.json`) took too long and I stopped it at 54 of 80
+attempts. During it the Ollama worker and reviewer ran on the CPU, because the escalation engine kept its GPU memory.
+That run is not used. Since then the loop stops the engine after each escalation, a run stops when an Ollama model is
+not on the GPU (`ollama_gpu_only`), and attempts and runs have time limits. So the earlier control result, 23 of 80 on
+2026-12-08 (`escalate-control-20261208-075731-3c46.json`), is history and not the number to beat.
+
+**Runs.** Both models are run fresh, first Qwen 3.6 until its 80 attempts are complete, then Qwen 4: the same commit,
+tasks, attempt limit, `ready_timeout` and `ollama_gpu_only: true`. The commit is `main` once this note and the limits of
+the short local checks (#38) are merged; its hash is written down before the first run.
+
+**Decision rule** (replaces "Decision rule" above). Switch the escalation to Qwen 4 only if it passes at least 6 more of
+its 80 attempts than Qwen 3.6. Otherwise, a tie included, it stays Qwen 3.6. The paired interval, tokens per pass and
+wall time per pass are reported and do not decide.
+
+**Limits.**
+- 6 minutes per attempt and 10 hours per run: `--attempt-limit 360 --run-limit 10`. A run also ends at 2 PM: one that
+  starts less than 10 hours before gets a shorter `--run-limit` at launch that ends it then. The `--run-limit` may
+  differ between parts and between models: it is written down for each part, but it is not one of the settings that must
+  match.
+- The 6 minutes include the engine's start, at each escalation, and the 32 s the loop keeps back to stop it.
+- The engine has 60 s to answer after it starts (`ready_timeout: 60`). One that does not, or that exits first, counts as
+  an error, unless the attempt's own limit comes first: then it is a `timeout`, a fail.
+- An attempt cut by its own 6-minute limit (result `timeout`) is a fail, not an error, also when something else failed
+  in it. It can end before 360 s, because the loop keeps time back for the cleanup. If its log names another error, it
+  is listed next to the results.
+- Apart from the attempts of a dropped part (see "Errors and stopped runs" below), an attempt is missing, not a fail,
+  and is run again, in two cases only: it has no result because the run ended or was stopped for any reason (an Ollama
+  model off the GPU included), or it has the result `timeout` and started less than 6 minutes before its run's time
+  limit (`--run-limit`) was due, so that the run's limit cut it and not its own. The report shows the second kind as
+  `timeout` too, so I take it out by hand, using the report's start time, its `run_limit` and the times in the attempt's
+  `trace.jsonl`. Every other `timeout` is a fail, also in the last attempt of a run.
+
+**Before each run**, and before each part of a resumed one: one uncounted warm-up call to every Ollama model used, and
+one start and stop of the engine. Once, before the first run, a smoke test records, for each model, the engine's start
+time and Ollama's reload time after an escalation. Its attempts are not counted. If either engine takes over 28 s to
+start, I decide about the attempt limit before any run. That decision rests on load times only, never on passes. A
+changed limit is the same for both models and goes in a dated note before the first run.
+
+**Errors and stopped runs** (replaces the last point of "Errors and stopped runs" above).
+- The rule is applied only when each model has 80 counted attempts, 20 per task, from one report or several. A part that
+  stopped early may say `finished: false`. A missing attempt is not counted, even in a report that says `finished:
+  true`.
+- The rerun for more than 8 errors stays, for both models. The errors are counted over all counted attempts of a run;
+  those in a dropped part do not count.
+- A run that stops early is finished by running only the missing number of attempts of each task, on the same commit and
+  settings. It is redone in full only if the commit or a setting can no longer be reproduced; the earlier parts are then
+  dropped, whatever they show. If the redo needs another commit or a setting both models share, both are redone, so they
+  still match. A finished attempt is never rerun because of its result.
+- Each part writes its own report. Passes, errors, tokens and seconds are added up. Every part has to pass the config
+  check above and have run on the commit and settings written down at launch. A part that fails this is dropped whole,
+  whatever it shows, and its attempts are missing and run again. The paired interval is given only when each model has a
+  single report of 80 attempts, since the attempt numbers start again in each part.
+
+**Written down at launch:** commit, `ollama_gpu_only`, `ready_timeout`, both limits, model, quantization, engine build,
+flags and start time.
+
+**Limits of this rule.** In the 2026-12-08 run, 24 of the 80 attempts took over 6 minutes, and 2 of those passed, so the
+attempt limit can cost passes. 6 of 80 is 7.5 points, less than the roughly 10 points the design's rule needed. A gain
+that small can be chance, so a switch under this rule does not show that Qwen 4 is better in general.
