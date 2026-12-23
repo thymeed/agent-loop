@@ -14,6 +14,9 @@ from .state import State, usage
 MAX_REJECTIONS = CONFIG["max_rejections"]
 APPROVED_TAG = "APPROVED"
 MAX_PATCH_CHARS = 6000
+# A reply stopped for repeating (trace.is_repeat_abort) costs a lap; fixed texts, never the server's.
+WORK_ERROR = "the worker's reply was stopped because it kept repeating itself; a shorter answer is needed"
+REVIEW_ABORTED = "REJECTED: no review was given because the reply was stopped for repeating."
 
 # Owner calls at the interrupt that end the run instead of asking for another lap.
 STOP_WORDS = {"stop", "quit", "end", "halt", "abort"}
@@ -200,8 +203,15 @@ def _with_reflection(prompt: str, note: str) -> str:
 
 def worker(s: State):
     note, spent = reflection(s)
-    resp = trace.llm_call("worker", MODELS["worker"], _with_reflection(_worker_prompt(s), note))
-    return {"work": answer_text(resp), "tokens": {"worker": usage(resp), **spent}, **_reflect_update(note)}
+    try:
+        resp = trace.llm_call("worker", MODELS["worker"], _with_reflection(_worker_prompt(s), note))
+    except Exception as exc:
+        if not trace.is_repeat_abort(exc):
+            raise
+        work, work_error, used = "", WORK_ERROR, usage(None)
+    else:
+        work, work_error, used = answer_text(resp), "", usage(resp)
+    return {"work": work, "work_error": work_error, "tokens": {"worker": used, **spent}, **_reflect_update(note)}
 
 
 def escalate(s: State):
@@ -218,12 +228,15 @@ def escalate(s: State):
             resp = trace.llm_call("escalation", MODELS["escalation"], prompt)
         finally:
             SERVER.shutdown()  # gives the GPU back to Ollama's next role; a server we did not start stays up
-    return {"work": answer_text(resp), "escalated": True, "tokens": {"escalate": usage(resp), **spent},
-            **_reflect_update(note)}
+    return {"work": answer_text(resp), "work_error": "", "escalated": True,
+            "tokens": {"escalate": usage(resp), **spent}, **_reflect_update(note)}
 
 
 def check(s: State):
     """Deterministic gate: run the code against the tests, or verify the citations."""
+    if s.get("work_error"):  # there is no reply: nothing is run, and nothing earlier counts for this lap
+        failed = {"tests_passed": False, "test_output": s["work_error"]}
+        return failed if is_research(s) or is_project(s) else {**failed, "code": ""}
     if is_research(s):
         passed, output = research.check_citations(s.get("work", ""), s["sources"])
         return {"tests_passed": passed, "test_output": output}
@@ -284,7 +297,13 @@ def reviewer(s: State):
             "Check the solution against the task. Your reply MUST start with the "
             f"single word {APPROVED_TAG} or REJECTED, then a short reason."
         )
-    resp = trace.llm_call("reviewer", MODELS["reviewer"], msg)
+    try:
+        resp = trace.llm_call("reviewer", MODELS["reviewer"], msg)
+    except Exception as exc:
+        if not trace.is_repeat_abort(exc):
+            raise
+        return {"review": REVIEW_ABORTED, "approved": False, "rejections": s.get("rejections", 0) + 1,
+                "tokens": {"reviewer": usage(None)}}
     text = answer_text(resp)
     # The prompt asks for a reply that starts with the word, and models often write it as markdown
     # ("**APPROVED** ...", "- APPROVED", "1. APPROVED"), sometimes after a zero-width character or a BOM.

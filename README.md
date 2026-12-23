@@ -20,6 +20,10 @@ a locked-down Docker sandbox, and deterministic checks, not the models, decide w
   `stop` or `accept` (case and trailing punctuation ignored) ends the run and
   records an `outcome`; anything longer is guidance, resets the counter, and
   sends it back for another lap.
+- Ollama stops a reply that keeps repeating tokens; the call is retried once. If the second try is
+  stopped the same way, a `worker` or `reviewer` call costs one lap instead of ending the run: the
+  worker's lap fails without anything being checked, and a stopped review counts as a rejection.
+  The call is counted with 0 tokens. The same stop in any other call still ends the run with an error.
 
 ## Install
 

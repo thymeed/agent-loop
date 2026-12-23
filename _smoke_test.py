@@ -8251,6 +8251,271 @@ def test_a_repeat_limit_abort_is_retried_once_but_other_unknown_errors_are_not()
     assert model.calls == 2
 
 
+ABORT_TEXT = "prediction aborted, token repeat limit reached"
+
+
+class _ScriptLLM:
+    """Plays its steps in order, the last one for ever: a string is a reply, an exception is raised, and a
+    function is called for the step. Past LIMIT calls it fails, so a run that never ends does not hang."""
+
+    LIMIT = 20
+
+    def __init__(self, *steps):
+        self.steps, self.calls, self.prompts = list(steps), 0, []
+
+    def invoke(self, msg):
+        self.calls += 1
+        self.prompts.append(msg)
+        if self.calls > self.LIMIT:
+            raise AssertionError(f"more than {self.LIMIT} model calls: the run does not end")
+        step = self.steps.pop(0) if len(self.steps) > 1 else self.steps[0]
+        if callable(step):
+            step = step()
+        if isinstance(step, BaseException):
+            raise step
+        return SimpleNamespace(content=step,
+                               usage_metadata={"input_tokens": 10, "output_tokens": 5, "total_tokens": 15})
+
+
+def _abort():
+    return _ServerError(ABORT_TEXT, -1)
+
+
+def _no_wait():
+    from agent_loop import trace
+    return mock.patch.object(trace, "RETRY_WAIT", 0)
+
+
+_ONE_CALL_NO_TOKENS = {"input": 0, "output": 0, "total": 0, "calls": 1}
+_NODE_STATE = {"task": "t", "plan": "p", "work": "w", "sources": [], "tests": [], "tests_passed": True}
+
+
+def test_only_a_second_try_that_hit_the_repeat_limit_makes_the_worker_or_reviewer_lose_a_lap():
+    from agent_loop import trace
+    cuda = _ServerError("CUDA error", 500)
+    cases = {  # name: (the errors of the two tries, whether the node turns them into a lost lap)
+        "abort, abort": ([_abort(), _abort()], True),
+        "CUDA, abort": ([cuda, _abort()], True),
+        "abort, CUDA": ([_abort(), cuda], False),
+        "status -1, other text": ([_ServerError("boom", -1)], False),
+        "same text, status 400": ([_ServerError(ABORT_TEXT, 400)], False),
+        "same text, no status": ([ValueError(ABORT_TEXT)], False),
+    }
+    for role in ("worker", "reviewer"):
+        for name, (errors, lost) in cases.items():
+            agent_nodes.MODELS[role] = _ScriptLLM(*errors)
+            spent = trace.start_count()
+            with _no_wait():
+                try:
+                    update = getattr(agent_nodes, role)(dict(_NODE_STATE))
+                except Exception as exc:
+                    assert not lost and exc is errors[-1], (role, name, exc)
+                    assert spent == {}, (role, name, spent)
+                    continue
+            assert lost, (role, name, update)
+            assert update["tokens"] == spent == {role: _ONE_CALL_NO_TOKENS}, (role, name, update, spent)
+            if role == "worker":
+                assert update["work"] == "" and update["work_error"] == agent_nodes.WORK_ERROR, update
+            else:
+                assert update["approved"] is False and update["rejections"] == 1, update
+                assert update["review"] == agent_nodes.REVIEW_ABORTED and update["review"].startswith("REJECTED")
+
+
+def test_a_repeat_limit_abort_past_the_deadline_is_a_timeout_and_not_a_lap():
+    from agent_loop import deadline, trace
+    for role in ("worker", "reviewer"):
+        model = _ScriptLLM(_abort())
+        agent_nodes.MODELS[role] = model
+        spent = trace.start_count()
+        with _no_wait(), mock.patch.object(deadline, "expired", lambda: model.calls >= 2):
+            try:
+                getattr(agent_nodes, role)(dict(_NODE_STATE))
+            except deadline.AttemptTimeout:
+                pass
+            else:
+                raise AssertionError(f"{role}: past the deadline it must be an AttemptTimeout")
+        assert spent == {}, spent
+
+
+def test_the_gpu_only_check_still_runs_after_a_repeat_limit_abort():
+    import json, pathlib, tempfile
+    from agent_loop import deadline, trace
+    path = pathlib.Path(tempfile.mkdtemp()) / "trace.jsonl"
+    cases = {  # name: (what the check does, what the worker node raises)
+        "all on the GPU": (lambda name: [], None),
+        "partly on the CPU": (lambda name: ["m"], trace.OffGpuError),
+        "cut by the deadline": (mock.Mock(side_effect=deadline.AttemptTimeout("cut")), deadline.AttemptTimeout),
+    }
+    for name, (check, expected) in cases.items():
+        agent_nodes.MODELS["worker"] = _ScriptLLM(_abort())
+        spent = trace.start_count()
+        path.unlink(missing_ok=True)
+        trace.begin(path)
+        raised = None
+        try:
+            with _no_wait(), mock.patch.object(trace, "ollama_models_off_gpu", check), mock.patch.dict(
+                    trace.CONFIG, {"ollama_gpu_only": True, "models": {"worker": "ollama:m"}}):
+                agent_nodes.worker(dict(_NODE_STATE))
+        except Exception as exc:
+            raised = type(exc)
+        finally:
+            trace.begin(None)
+        events = [json.loads(line)["event"] for line in path.read_text(encoding="utf-8").splitlines()]
+        assert raised is expected, (name, raised)
+        assert events == ["llm_start", "llm_retry", "llm_error"], (name, events)
+        assert spent == ({} if expected is trace.OffGpuError else {"worker": _ONE_CALL_NO_TOKENS}), (name, spent)
+
+
+def test_a_repeat_limit_abort_in_the_lead_reflect_or_escalation_call_still_raises():
+    state = {**_NODE_STATE, "tests_passed": False}
+    cases = {  # name: (node, model entry that aborts, prompt variants)
+        "lead": (agent_nodes.lead, "lead", []),
+        "reflect": (agent_nodes.worker, "worker", ["reflect"]),
+        "escalation": (agent_nodes.escalate, "escalation", []),
+    }
+    for name, (node, entry, variants) in cases.items():
+        error = _abort()
+        with _no_wait(), mock.patch.dict(agent_nodes.MODELS, {entry: _ScriptLLM(error)}), mock.patch.dict(
+                agent_nodes.CONFIG, {"prompt_variants": variants}), mock.patch.dict(
+                agent_nodes.CONFIG["models"], {"escalation": "ollama:big"}):
+            try:
+                node(dict(state))
+            except _ServerError as exc:
+                assert exc is error, name
+            else:
+                raise AssertionError(f"{name} must raise")
+
+
+def test_the_reflect_tokens_are_kept_when_the_worker_call_hits_the_repeat_limit():
+    with _no_wait(), mock.patch.dict(agent_nodes.CONFIG, {"prompt_variants": ["reflect"]}):
+        agent_nodes.MODELS["worker"] = _ScriptLLM("note", _abort())
+        update = agent_nodes.worker({**_NODE_STATE, "tests_passed": False})
+    assert update["tokens"]["reflect"]["total"] == 15 and update["tokens"]["worker"] == _ONE_CALL_NO_TOKENS, update
+
+
+def _abort_run(thread, worker, reviewer, *, escalation=None, **kw):
+    """A code run through the graph with scripted models; returns (final state, the counts, the trace path).
+    Escalation is off unless `escalation`, its fake's code, is given."""
+    import pathlib, tempfile
+    from agent_loop import trace
+    install(escalation=escalation)
+    agent_nodes.MODELS["worker"], agent_nodes.MODELS["reviewer"] = worker, reviewer
+    runs_dir = pathlib.Path(tempfile.mkdtemp())
+    spent = trace.start_count()
+    with _no_wait(), mock.patch.object(agent_nodes, "unload_ollama_models", lambda: []):
+        values = cli.run("is_palindrome", thread=thread, runs_dir=runs_dir, resume_with="stop", **kw)
+    return values, spent, runs_dir / thread / "trace.jsonl"
+
+
+def test_repeat_limit_aborts_cost_one_lap_each_and_the_next_good_lap_is_approved():
+    import json
+    import ollama
+    from agent_loop import dashboard
+    ok, bad = "APPROVED: fine", [_abort(), _abort()]
+    cases = {  # name: (worker steps, reviewer steps, aborted calls)
+        "worker, ollama's own error": ([*[ollama.ResponseError(ABORT_TEXT)] * 2, GOOD], [ok], 1),
+        "reviewer on green tests": ([GOOD], [*bad, ok], 1),
+        "reviewer on red tests": ([BROKEN, GOOD], [*bad, ok], 1),
+        "both in one lap": ([*bad, GOOD], [*bad, ok], 2),
+    }
+    for name, (worker_steps, reviewer_steps, aborted) in cases.items():
+        worker = _ScriptLLM(*worker_steps)
+        values, spent, path = _abort_run(f"abort-{name}", worker, _ScriptLLM(*reviewer_steps))
+        assert values["approved"] and values["tests_passed"] and values["rejections"] == 1, (name, values)
+        assert not values.get("outcome") and values["work_error"] == "", (name, values)
+        assert values["tokens"] == spent, (name, values["tokens"], spent)
+        assert spent["worker"]["calls"] == 2 and spent["reviewer"]["calls"] == 2, (name, spent)
+        events = [json.loads(line)["event"] for line in path.read_text(encoding="utf-8").splitlines()]
+        assert events.count("llm_retry") == events.count("llm_error") == aborted, (name, events)
+        summary = dashboard.summarize_run("x", path)
+        assert summary["status"] == "finished" and not summary["thinking"], (name, summary)
+
+
+def test_a_worker_or_reviewer_that_always_hits_the_repeat_limit_reaches_escalation_then_the_cap():
+    cases = {  # name: (worker, reviewer, escalation code, approved)
+        "worker, escalation fails": (_ScriptLLM(_abort()), _ScriptLLM("APPROVED"), BROKEN, False),
+        "worker, escalation passes": (_ScriptLLM(_abort()), _ScriptLLM("APPROVED"), GOOD, True),
+        "reviewer": (_ScriptLLM(GOOD), _ScriptLLM(_abort()), GOOD, False),
+    }
+    for name, (worker, reviewer, code, approved) in cases.items():
+        values, spent, _ = _abort_run(f"cap-{name}", worker, reviewer, escalation=code)
+        escalation = agent_nodes.MODELS["escalation"]
+        assert bool(values["approved"]) is approved and escalation.calls == 1, (name, values)
+        assert spent["worker"]["calls"] == agent_nodes.MAX_REJECTIONS and spent["escalate"]["calls"] == 1, spent
+        assert values["tokens"] == spent and values["work_error"] == "", (name, values)
+        if not approved:
+            assert values["outcome"].startswith("capped"), (name, values)
+
+
+def test_owner_guidance_after_aborted_laps_is_followed_by_a_clean_lap():
+    install()
+    agent_nodes.MODELS["worker"] = _ScriptLLM(*[_abort() for _ in range(2 * agent_nodes.MAX_REJECTIONS)], GOOD)
+    with _no_wait():
+        nodes, state = drive("abort-guidance", resume="please keep it short", tests=checks.TESTS,
+                             stop_after_pauses=2)  # bounded if it fails
+    assert "ask_tai" in nodes and state.values["approved"] and state.values["work_error"] == "", state.values
+
+
+def test_earlier_good_code_is_not_a_pass_after_the_worker_hits_the_repeat_limit():
+    values, _, _ = _abort_run("abort-stale", _ScriptLLM(GOOD, _abort()), _ScriptLLM("REJECTED: again"))
+    assert not values["tests_passed"] and values["code"] == "" and values["work"] == "", values
+    assert values["test_output"] == agent_nodes.WORK_ERROR and ABORT_TEXT not in str(values), values
+
+
+def test_an_aborted_project_lap_is_not_a_pass_and_runs_no_tests_on_the_earlier_green_workspace():
+    import pathlib, tempfile
+    calls = []
+    with _no_wait(), mock.patch.object(agent_nodes.sandbox, "run_project_tests", _fake_project_tests(calls)):
+        root = pathlib.Path(tempfile.mkdtemp())
+        orig = _project(root / "orig", BUGGY)
+        install(review="REJECTED: again")
+        agent_nodes.MODELS["worker"] = _ScriptLLM(FIX, _abort())
+        values = cli.run("Fix add()", kind="project", project=str(orig), thread="abort-project",
+                         runs_dir=root / "runs", resume_with="stop")
+    assert len(calls) == 1, "only the lap that was applied is tested"
+    assert not values["tests_passed"] and values["test_output"] == agent_nodes.WORK_ERROR, values
+
+
+def test_a_research_run_recovers_from_a_repeat_limit_abort():
+    cited = 'Recall is open [arXiv:2312.00752] "Open problems remain for in-context recall".'
+    with mock.patch.object(research, "fetch_papers", lambda query, max_papers: PAPERS):
+        values, _, _ = _abort_run("abort-research", _ScriptLLM(_abort(), _abort(), cited),
+                                  _ScriptLLM("APPROVED"), kind="research", query="ssm", max_papers=3)
+    assert values["approved"] and values["rejections"] == 1 and values["work_error"] == "", values
+
+
+def test_an_eval_attempt_with_lost_laps_reports_its_result_laps_and_escalation():
+    import pathlib, tempfile
+    from agent_loop import deadline
+    now = [0.0]
+
+    def late():
+        now[0] = 100.0
+        return RuntimeError("the deadline passed during this call")
+
+    bad, boom, ok = [_abort(), _abort()], ValueError("boom"), "APPROVED: fine"
+    cases = {  # name: (worker steps, reviewer steps, escalation steps or None, (result, laps, escalated))
+        "worker lap lost": ([*bad, GOOD], [ok], None, ("approved", 2, False)),
+        "worker lap lost, then a worker error": ([*bad, boom], [ok], None, ("error", 1, False)),
+        "review lost, then a reviewer error": ([GOOD], [*bad, boom], None, ("error", 2, False)),
+        "worker always aborts, escalation passes": ([_abort()], [ok], [GOOD], ("approved", 4, True)),
+        "worker and escalation always abort": ([_abort()], [ok], [_abort()], ("error", 4, True)),
+        "worker and reviewer always abort": ([_abort()], [_abort()], [GOOD], ("capped", 4, True)),
+        "worker lap lost, then the deadline": ([*bad, late], ["REJECTED: no"], None, ("timeout", 1, False)),
+    }
+    for number, (name, (worker, reviewer, escalation, expected)) in enumerate(cases.items()):
+        now[0] = 0.0
+        install(escalation=None if escalation is None else GOOD)
+        agent_nodes.MODELS["worker"], agent_nodes.MODELS["reviewer"] = _ScriptLLM(*worker), _ScriptLLM(*reviewer)
+        if escalation is not None:
+            agent_nodes.MODELS["escalation"] = _ScriptLLM(*escalation)
+        with _no_wait(), mock.patch.object(deadline, "_clock", lambda: now[0]), \
+                mock.patch.object(agent_nodes, "unload_ollama_models", lambda: []):
+            r = evals.run_attempt("t", Task("is_palindrome", tests=checks.TESTS), number, "lost-laps",
+                                  pathlib.Path(tempfile.mkdtemp()), None, deadline_at=50)
+        assert (r["result"], r["laps"], r["escalated"]) == expected, (name, r)
+
+
 def test_real_docker_planted_startup_code_cannot_fake_a_pass_but_the_old_command_could():
     """The attack: files in the project that load before pytest and force a green result."""
     import pathlib, tempfile

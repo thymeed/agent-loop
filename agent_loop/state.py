@@ -17,6 +17,7 @@ class State(TypedDict):
     review: NotRequired[str]   # only the truly optional ones
     reflection: NotRequired[str]   # the `reflect` variant: the worker's note on why its last attempt failed
     work: str
+    work_error: NotRequired[str]   # why the last lap has no reply to check ("" when it has one)
     code: str
     tests_passed: bool
     test_output: str
