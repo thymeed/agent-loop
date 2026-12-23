@@ -104,7 +104,7 @@ def apply(s: State):
     if not is_project(s):
         return {}
     result = workspace.apply_blocks(Path(s["workspace"]), s.get("work", ""),
-                                    protected=_protected(s))
+                                    protected=_protected(s), original=Path(s["project_dir"]))
     return {"changed": sorted(set(s.get("changed", [])) | set(result.written)),
             "apply_errors": result.errors, "apply_notes": result.skipped}
 
