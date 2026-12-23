@@ -182,3 +182,55 @@ flags and start time.
 **Limits of this rule.** In the 2026-12-08 run, 24 of the 80 attempts took over 6 minutes, and 2 of those passed, so the
 attempt limit can cost passes. 6 of 80 is 7.5 points, less than the roughly 10 points the design's rule needed. A gain
 that small can be chance, so a switch under this rule does not show that Qwen 4 is better in general.
+
+## Dated note, 2026-12-23 (second): both models are run again after two fixes (appended; nothing above is edited)
+Written after a finished Qwen 3.6 run whose result I know, and before any counted Qwen 4 attempt. It replaces the
+parts of the first note of this date that it names; the rest of that note stands.
+
+**What happened.** The Qwen 3.6 run under the first note (`escalate-qwen36-20261223-052541-b033.json`, commit
+`19914e2`) finished with 80 counted attempts: 13 passes, 10 timeouts, 7 errors. Two things other than the quality of
+the code shaped it:
+- 47 of the 64 answers the escalation gave were refused before any test, because their code block was labelled
+  `python` and not with the file path. In the run of 2026-12-08 it was 39 of 80. The comparison could have measured
+  how a model labels its blocks more than whether its code works.
+- All 7 errors were Ollama stopping a worker or reviewer reply that kept repeating itself, twice in a row. Each ended
+  its attempt, 6 of them before the escalation was asked.
+
+**What changes in the loop,** for both models alike:
+- A reply with no path on any block is accepted when it is certain which existing file each `python` or `py` block
+  replaces: the block has every top-level function, class, import, constant and type alias of exactly one file of the
+  original project, tests and protected files left out, and no two blocks match the same file. A file without
+  functions or classes takes only a block without them. Any other code fence, or any doubt, refuses the whole reply.
+  Replies with a path block are handled as before.
+- A worker reply stopped for repeating twice in a row fails its lap, and a reviewer reply stopped that way is a
+  rejection. Neither ends the attempt as an error any more. The same stop in any other call, the lead's or the
+  escalation's, still does.
+
+**One setting changes,** the same for both models: `project_test_timeout: 30`, so one test run in the sandbox is
+stopped after 30 s instead of 120. In the run above, `shlexlite` attempt 17 lost 240 of its 360 s to two test runs
+that never finished. The other 216 test runs of that run took at most 4.84 s each, and the 243 of the 2026-12-08 run
+at most 5.73 s. A test run that is stopped fails its lap, as before. The value is written down at launch with the
+other settings.
+
+**Runs** (replaces the commit in "Runs" of the first note). The run above was complete and valid under the first note:
+7 errors are not more than 8. I drop it anyway, after seeing its result, because of the two problems above. This is an
+exception, made once, to two rules in "Errors and stopped runs" of that note: that a run is redone in full only if the
+commit or a setting can no longer be reproduced, and that a finished attempt is never rerun because of its result.
+None of its attempts count. Both models are run fresh, 80 attempts each, first Qwen 3.6 and then Qwen 4, on one new
+commit: `main` once both fixes and this note are merged. Its hash is written down before the first run. From then on
+that section applies again as written.
+
+**Not changed.** The decision rule (at least 6 more passes than Qwen 3.6, otherwise it stays Qwen 3.6), the limits of
+6 minutes per attempt and 10 hours per run with the end at 2 PM, `ready_timeout: 60`, `ollama_gpu_only: true`, the
+tasks, the engine flags, the prompts and the warm-up. Qwen 4 took 32.9 s to start once in the smoke test, over the 28
+s mark of the first note; I kept the 6 minutes.
+
+**What I knew when writing this.** The results above: 12 of the 13 passes were in `csvrow` and 1 in `semver`. A dry
+check of the saved answers, without running them, places 46 of the 47 refused ones. I ran one of them, from `csvrow`,
+through the loop with the first fix: it fails 1 of its 11 tests. I do not know how many of the others would pass. No
+Qwen 4 attempt has been counted. The smoke test was one uncounted `csvrow` attempt per model: both passed through the
+escalation, and both answers had the file path on their block.
+
+**Before the first run.** One uncounted attempt per model on the new commit, to see that the loop still runs from
+start to end. Each has its own report and label and is never added to the 80. Its result decides nothing about the
+models. If one shows that the loop needs another fix, no run starts before a new dated note.
