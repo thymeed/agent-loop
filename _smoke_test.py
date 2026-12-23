@@ -1974,7 +1974,8 @@ def test_stop_tree_stops_and_waits_for_a_posix_child_that_left_the_process_group
         proc.code = 0  # the launcher exits on SIGTERM
     with mock.patch.object(server_mod, "_signal_group", group_signal):
         server_mod.stop_tree(Root(), posix=True, exit_code=lambda p, posix: p.poll(),
-                             posix_descendants=lambda pid: {11: "1", 12: "1"}, start_time=lambda pid: "1",
+                             posix_descendants=lambda pid: {11: "1", 12: "1"},
+                             start_times=lambda pids: {p: "1" for p in pids},
                              kill=lambda pid, sig: sent.append((pid, sig)),
                              pid_alive=lambda pid: pid == 11 and now[0] < 0.75,  # still there for 3 ticks
                              group_alive=lambda pgid: False, warn=warnings.append,
@@ -2096,7 +2097,7 @@ def test_stop_tree_after_sigterm_timed_out_lists_once_and_sends_sigkill_only_whe
     with mock.patch.object(server_mod, "_signal_group", lambda proc, sig: sent.append(("group", sig))):
         server_mod.stop_tree(Root(), posix=True, exit_code=lambda p, posix: p.poll(),
                              posix_descendants=listing, kill=lambda p, sig: sent.append((p, sig)),
-                             start_time=lambda pid: "2" if pid == 12 and now[0] >= 10 else "1",
+                             start_times=lambda pids: {p: "2" if p == 12 and now[0] >= 10 else "1" for p in pids},
                              pid_alive=lambda pid: False, group_alive=lambda pgid: False,
                              sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0])
     assert (11, server_mod._SIGKILL) in sent and (12, server_mod._SIGKILL) not in sent, sent
@@ -2120,7 +2121,8 @@ def test_stop_tree_sends_sigkill_to_a_surviving_descendant_only_when_its_start_t
                 reads.append(pid)
                 return at_walk if len(reads) <= 1 else later  # the check before SIGTERM, then later
             with mock.patch.object(server_mod, "_signal_group", lambda p, sig: None):
-                server_mod.stop_tree(proc, posix=True, posix_descendants=lambda pid: {11: at_walk}, start_time=start_time,
+                server_mod.stop_tree(proc, posix=True, posix_descendants=lambda pid: {11: at_walk},
+                                     start_times=lambda pids: {p: start_time(p) for p in pids},
                                      exit_code=lambda p, posix: 0 if root_exits and now[0] > 0 else None,
                                      kill=lambda p, sig: sent.append((sig, now[0], "reap" in proc.log)),
                                      pid_alive=lambda pid: alive and not any(s == server_mod._SIGKILL
@@ -2178,7 +2180,7 @@ def _stop_with_an_own_session_child(table_lost, at_listing="t", later="t", survi
                              posix_descendants=lambda pid: {} if proc.exited else {20: at_listing},
                              group_alive=group_alive, kill=kill,
                              pid_alive=lambda pid: alive[0] and not (gone and now[0] >= 10),
-                             start_time=start_time, warn=warnings.append,
+                             start_times=lambda pids: {p: start_time(p) for p in pids}, warn=warnings.append,
                              sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0])
     return sent, alive[0], warnings
 
@@ -2248,8 +2250,8 @@ def test_stop_tree_kills_an_own_session_child_at_once_when_the_launcher_was_reap
 
 def _stop_after_the_launcher_exits_on_sigterm(exits_at, table_lost=False, ps_cost=0.0):
     """Run `stop_tree` on a launcher that exits on SIGTERM at second `exits_at` and has a listed child in its own
-    session that ignores SIGTERM. Each start time or group check takes `ps_cost` seconds, cut to the stop budget left,
-    and reads nothing when cut. `table_lost`: the group table cannot be read once the launcher has exited.
+    session that ignores SIGTERM. Each look at start times or group check takes `ps_cost` seconds, cut to the stop
+    budget left, and reads nothing when cut. `table_lost`: the group table cannot be read once the launcher has exited.
     Returns (signals to the group and the child as (who, signal, second), child alive, warnings, seconds)."""
     from agent_loop import server as server_mod
     now, sent, warnings, alive = [0.0], [], [], [True]
@@ -2259,6 +2261,10 @@ def _stop_after_the_launcher_exits_on_sigterm(exits_at, table_lost=False, ps_cos
         now[0] += min(ps_cost, left)
         return left > 0 and left >= ps_cost
 
+    def start_times(pids):
+        ran = ps_ran()
+        return {p: "t" if ran else None for p in pids}
+
     def kill(pid, sig):
         sent.append(("child", sig, now[0]))
         alive[0] = alive[0] and sig != server_mod._SIGKILL
@@ -2267,7 +2273,7 @@ def _stop_after_the_launcher_exits_on_sigterm(exits_at, table_lost=False, ps_cos
                              posix_descendants=lambda pid: {20: "t"}, kill=kill, pid_alive=lambda pid: alive[0],
                              group_alive=lambda pgid: None if not ps_ran() or (table_lost and now[0] >= exits_at)
                              else now[0] < exits_at,
-                             start_time=lambda pid: "t" if ps_ran() else None, warn=warnings.append,
+                             start_times=start_times, warn=warnings.append,
                              sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0])
     return sent, alive[0], warnings, now[0]
 
@@ -2309,7 +2315,7 @@ def test_stop_tree_keeps_no_budget_back_when_sigkill_has_gone_out_or_nothing_was
             server_mod.stop_tree(_UnreapedProc(), posix=True, posix_descendants=lambda pid: listed, kill=kill,
                                  exit_code=lambda p, posix: 0 if now[0] >= exits_at else None,
                                  group_alive=lambda pgid: now[0] < 17,  # a member outlasts the launcher
-                                 pid_alive=lambda pid: alive[0], start_time=lambda pid: "t",
+                                 pid_alive=lambda pid: alive[0], start_times=lambda pids: {p: "t" for p in pids},
                                  sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0])
         assert sent.count(server_mod._SIGKILL) == group_kills and 17 <= now[0] < 18, (name, sent, now)
 
@@ -2332,7 +2338,7 @@ def test_stop_tree_waits_a_bounded_time_for_a_posix_descendant_after_sigkill():
             return not (killed_at and dies_after is not None and now[0] >= killed_at[0][1] + dies_after)
         with mock.patch.object(server_mod, "_signal_group", lambda p, sig: None):
             server_mod.stop_tree(Root(), posix=True, posix_descendants=lambda pid: {11: "100", 12: "100"},
-                                 start_time=lambda pid: "100", kill=kill, pid_alive=alive,
+                                 start_times=lambda pids: {p: "100" for p in pids}, kill=kill, pid_alive=alive,
                                  exit_code=lambda p, posix: 0 if now[0] > 0 else None, group_alive=lambda pgid: False,
                                  sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0])
         assert [p for p, _ in killed_at] == [11, 12], (name, killed_at)
@@ -2367,7 +2373,7 @@ def test_posix_stop_tree_ends_within_the_stop_budget_when_nothing_exits():
     with mock.patch.object(server, "_signal_group", lambda proc, sig: sent.append((proc.pid, sig))):
         server.stop_tree(Proc(), posix=True, group_alive=lambda pgid: True,
                          posix_descendants=lambda pid: {11: "t"}, pid_alive=lambda pid: True,
-                         start_time=lambda pid: "t", kill=kill,
+                         start_times=lambda pids: {p: "t" for p in pids}, kill=kill,
                          sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0],
                          exit_code=lambda p, posix: None, warn=lambda m: None)
     assert 20 <= now[0] < 21, now  # the budget, not the per-wait ends, cuts the stop short
@@ -2395,7 +2401,7 @@ def test_posix_sigterm_grace_is_cut_to_the_stop_budget():
     with mock.patch.object(server, "_signal_group", lambda proc, sig: sent.append((proc.pid, sig, now[0]))):
         server.stop_tree(Proc(), posix=True, group_alive=lambda pgid: True,
                          posix_descendants=list_once, pid_alive=lambda pid: True,
-                         start_time=lambda pid: "t",
+                         start_times=lambda pids: {p: "t" for p in pids},
                          kill=lambda pid, sig: sent.append((pid, sig, now[0])),
                          sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0],
                          exit_code=lambda p, posix: None, warn=lambda m: None)
@@ -2422,7 +2428,7 @@ def test_posix_kill_and_reap_is_cut_to_the_stop_budget():
     with mock.patch.object(server, "_signal_group", lambda proc, sig: sent.append((proc.pid, sig, now[0]))):
         server.stop_tree(Proc(), posix=True, group_alive=lambda pgid: None,
                          posix_descendants=list_once, pid_alive=lambda pid: True,
-                         start_time=lambda pid: "t",
+                         start_times=lambda pids: {p: "t" for p in pids},
                          kill=lambda pid, sig: sent.append((pid, sig, now[0])),
                          sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0],
                          exit_code=lambda p, posix: None, warn=lambda m: None)
@@ -2438,7 +2444,7 @@ def test_stop_tree_cuts_ps_to_the_stop_budget_while_it_runs():
         server.stop_tree(SimpleNamespace(pid=10, returncode=None, poll=lambda: None), posix=True,
                          group_alive=lambda pgid: True,
                          posix_descendants=lambda pid: seen.append(server._ps_timeout()) or {11: "t"},
-                         pid_alive=lambda pid: True, start_time=lambda pid: "t",
+                         pid_alive=lambda pid: True, start_times=lambda pids: {p: "t" for p in pids},
                          kill=lambda pid, sig: None,
                          sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0],
                          exit_code=lambda p, posix: None, warn=lambda m: None)
@@ -2586,7 +2592,7 @@ def test_every_wait_of_a_stop_ends_by_the_stop_budget():
         with mock.patch.object(server, "_signal_group", signal_group):
             server.stop_tree(SimpleNamespace(pid=10, returncode=None, poll=lambda: None), posix=True,
                              group_alive=group_alive, posix_descendants=lambda pid: {}, pid_alive=lambda pid: False,
-                             start_time=lambda pid: "t", kill=lambda pid, sig: None,
+                             start_times=lambda pids: {p: "t" for p in pids}, kill=lambda pid, sig: None,
                              sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0],
                              exit_code=exit_code, warn=lambda m: None)
         assert 20 - 1e-9 <= now[0] <= 20 + 1e-9, (name, now)
@@ -2594,8 +2600,9 @@ def test_every_wait_of_a_stop_ends_by_the_stop_budget():
     posix_stop("the second grace wait", {term: 0.03}, lambda p, posix: None, lambda pgid: True)
     posix_stop("the group wait after an exited launcher", {term: 10.1}, lambda p, posix: 0, lambda pgid: True)
     posix_stop("the kill-and-reap wait", {term: 2.03}, lambda p, posix: None, lambda pgid: None)
-    came_back = iter([False] + [True] * 1000)  # gone at the group wait, there again for the last SIGKILL
-    posix_stop("the last wait", {term: 10.1}, lambda p, posix: 0, lambda pgid: next(came_back))
+    posix_stop("the last wait", {term: 0.03}, lambda p, posix: 0, lambda pgid: True)  # the group stays
+    came_back = iter([False] + [True] * 1000)  # gone at the group wait, there again when asked once more
+    posix_stop("the wait after a late SIGKILL", {term: 10.1}, lambda p, posix: 0, lambda pgid: next(came_back))
 
     now = [0.0]
 
@@ -2646,7 +2653,7 @@ def test_ps_is_not_run_once_the_stop_budget_is_spent():
             mock.patch.object(server.subprocess, "run") as run:
         assert server._posix_group_table() is None
         assert server._posix_descendants(1) is None
-        assert server._posix_start_time(1) is None
+        assert server._posix_start_times([1]) == {1: None}
         run.assert_not_called()
 
 
@@ -2661,10 +2668,10 @@ def test_ps_timeout_is_cut_to_the_stop_budget():
     no_proc = mock.patch.object(server, "Path", lambda *p: pathlib.Path("/no-such/proc/self/stat"))
     with no_proc, mock.patch.object(server.subprocess, "run", run), \
             mock.patch.object(server, "_ps_until", 4.0), mock.patch.object(server, "_ps_clock", lambda: 0.0):
-        server._posix_start_time(1)
+        server._posix_start_times([1])
     assert seen[-1] == 4.0, seen
     with no_proc, mock.patch.object(server.subprocess, "run", run), mock.patch.object(server, "_ps_until", None):
-        server._posix_start_time(1)
+        server._posix_start_times([1])
     assert seen[-1] == 10, seen
 
 
@@ -2712,20 +2719,469 @@ def test_the_posix_start_time_is_read_from_proc_or_ps_and_is_none_when_unreadabl
             (root / rel).write_text(text)
         fake_path = lambda *p: root.joinpath(*(part.lstrip("/") for part in p))
         with mock.patch.object(server_mod, "Path", fake_path):
-            for pid, expected in [(11, "22"), (12, None), (13, None)]:
-                assert server_mod._posix_start_time(pid) == expected, pid
+            assert server_mod._posix_start_times([11, 12, 13]) == {11: "22", 12: None, 13: None}
     no_proc = lambda *p: pathlib.Path("/no-such-proc-dir/self/stat")
-    for name, code, out, expected in [("read", 0, "Mon Jan  5 10:00:00 2026\n", "Mon Jan  5 10:00:00 2026"),
-                                      ("no such PID", 1, "", None), ("failed with output", 1, "x\n", None),
-                                      ("empty", 0, "\n", None), ("ps cannot run", OSError("no ps"), "", None),
-                                      ("ps times out", subprocess.TimeoutExpired("ps", 30), "", None)]:
+    when, later = "Mon Jan  5 10:00:00 2026", "Mon Jan  5 10:00:07 2026"
+    table = f"1 0 {when}\n11 1 {when}    \n12 1 {later}\n13 1\n"
+    unread = {11: None, 12: None}
+    for name, code, out, pids, expected in [
+            ("read", 0, table, [11, 12], {11: when, 12: later}),
+            ("one missing, one without a start time", 0, table, [11, 13, 99], {11: when, 13: None, 99: None}),
+            ("failed with output", 1, table, [11, 12], unread), ("empty", 0, "\n", [11, 12], unread),
+            ("nothing printed", 0, "", [11, 12], unread), ("malformed", 0, table + "x y z\n", [11, 12], unread),
+            ("ps cannot run", OSError("no ps"), "", [11, 12], unread),
+            ("ps times out", subprocess.TimeoutExpired("ps", 30), "", [11, 12], unread)]:
+        runs = []
+
         def run(argv, **kwargs):
-            assert argv == ["ps", "-o", "lstart=", "-p", "11"] and kwargs["timeout"], (argv, kwargs)
+            runs.append(argv)
+            assert argv == ["ps", "-A", "-o", "pid=", "-o", "ppid=", "-o", "lstart="], argv
+            assert kwargs["timeout"], kwargs
             if isinstance(code, Exception):
                 raise code
             return subprocess.CompletedProcess(argv, code, stdout=out, stderr="")
         with mock.patch.object(server_mod, "Path", no_proc), mock.patch.object(server_mod.subprocess, "run", run):
-            assert server_mod._posix_start_time(11) == expected, name
+            assert server_mod._posix_start_times(pids) == expected, name
+            assert len(runs) == 1, (name, runs)
+            assert server_mod._posix_start_times([]) == {} and len(runs) == 1, (name, runs)
+
+
+def _stop_over_a_fake_ps(children, ps_cost, exits_at, table_lost=False, look_fails=False, exit_lag=0.0,
+                         die_lag=0.0, killed_at=None, looks_fail_until=0.0, termed_at=None, hang_until=0.0):
+    """Run `stop_tree` with the real listing, group check and start-time reader over a fake `ps` that takes `ps_cost`
+    seconds and times out, costing only its timeout, when given less. The launcher exits on SIGTERM at second
+    `exits_at`; with None only on the group's SIGKILL. It has `children` children, each in its own session, that
+    ignore SIGTERM and die `die_lag` seconds after SIGKILL. `table_lost`: the group table cannot be read. `look_fails`:
+    True, the first read of the start times after the group's SIGKILL fails; "ever", all of them do; a number, the
+    first one from that second on does. `looks_fail_until`: every read of the start times after the listing fails when
+    it starts before that second. `hang_until`: such a read that starts before that second hangs, so it costs its whole
+    timeout and raises. `exit_lag`: seconds the launcher's exit shows after that SIGKILL. `killed_at` and `termed_at`
+    collect the seconds of the children's SIGKILLs and SIGTERMs.
+    Returns (`ps` runs, signals to them, children alive, warnings, seconds)."""
+    from agent_loop import server as server_mod
+    now, runs, kills, warnings = [0.0], [], [], []
+    alive = set(range(20, 20 + children))
+    sent, failed, dead_at = set(), [], {}  # signals to the group, the looks that failed, when children die
+
+    def running():
+        return {p for p in alive if now[0] < dead_at.get(p, float("inf"))}
+    proc = _KillableLauncher(False, "KILL", lambda: now[0])
+    when = "Mon Jan  5 10:00:00 2026"
+
+    def exited():
+        return proc.exited and now[0] >= proc.dies_at
+
+    def group_signal(p, sig):
+        sent.add(sig)
+        if sig == server_mod._SIGKILL:
+            if not (proc.exited and proc.dies_at <= now[0] + exit_lag):
+                proc.exited, proc.dies_at = True, now[0] + exit_lag
+        elif exits_at is not None:
+            proc.exited, proc.dies_at = True, exits_at
+
+    def run(argv, timeout, **kwargs):
+        runs.append(argv)
+        if timeout < ps_cost:
+            now[0] += timeout
+            raise subprocess.TimeoutExpired(argv, timeout)
+        started_at = now[0]
+        if "lstart=" in argv and started_at < hang_until and sum("lstart=" in run for run in runs) > 1:
+            now[0] += timeout
+            raise subprocess.TimeoutExpired(argv, timeout)
+        now[0] += ps_cost
+        if table_lost and "pgid=" in argv:
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="")
+        due = server_mod._SIGKILL in sent if look_fails in (True, "ever") else now[0] >= look_fails
+        if look_fails and "lstart=" in argv and due and (look_fails == "ever" or not failed):
+            failed.append(now[0])
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="")
+        if "lstart=" in argv and started_at < looks_fail_until and sum("lstart=" in run for run in runs) > 1:
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="")
+        rows = [{"pid": "1", "ppid": "0", "pgid": "1", "stat": "S", "lstart": when},
+                {"pid": "10", "ppid": "1", "pgid": "10", "stat": "Z" if exited() else "S", "lstart": when}]
+        rows += [{"pid": str(p), "ppid": "1" if exited() else "10", "pgid": str(p), "stat": "S", "lstart": when}
+                 for p in sorted(running())]
+        columns = [value.rstrip("=") for flag, value in zip(argv, argv[1:]) if flag == "-o"]
+        out = "".join(" ".join(row[name] for name in columns) + "\n" for row in rows)
+        return subprocess.CompletedProcess(argv, 0 if rows else 1, stdout=out, stderr="")
+
+    def kill(pid, sig):
+        kills.append((pid, sig))
+        if sig == server_mod._SIGKILL:
+            dead_at.setdefault(pid, now[0] + die_lag)
+            if killed_at is not None:
+                killed_at.append(now[0])
+        elif termed_at is not None:
+            termed_at.append(now[0])
+    patch_path, _ = _fake_ps("")
+    with patch_path, mock.patch.object(server_mod.subprocess, "run", run), \
+            mock.patch.object(server_mod, "os", SimpleNamespace(name="posix", killpg=lambda pid, sig: None)), \
+            mock.patch.object(server_mod, "_signal_group", group_signal):
+        server_mod.stop_tree(proc, posix=True, exit_code=lambda p, posix: 0 if exited() else None,
+                             kill=kill, pid_alive=lambda pid: pid in running(), warn=warnings.append,
+                             sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0])
+    assert bool(failed) == bool(look_fails), runs
+    return runs, kills, running(), warnings, now[0]
+
+
+def test_a_stop_runs_ps_as_often_for_five_children_as_for_one():
+    from agent_loop import server as server_mod
+    for exits_at in (9.5, None):
+        counts = []
+        for children in (1, 2, 5):
+            runs, kills, alive, warnings, _ = _stop_over_a_fake_ps(children, 0.2, exits_at)
+            assert len([p for p, sig in kills if sig == server_mod._SIGKILL]) == children, (exits_at, kills)
+            counts.append(len(runs))
+        assert len(set(counts)) == 1, (exits_at, counts)
+
+
+def test_a_slow_ps_does_not_leave_a_child_without_sigkill():
+    from agent_loop import server as server_mod
+    for children in (2, 5):
+        runs, kills, alive, warnings, seconds = _stop_over_a_fake_ps(children, 2.0, None)
+        killed = sorted(p for p, sig in kills if sig == server_mod._SIGKILL)
+        assert killed == list(range(20, 20 + children)) and not alive, (children, killed, alive)
+        assert warnings == [] and seconds <= server_mod.STOP_BUDGET, (children, warnings, seconds)
+
+
+def test_a_child_whose_look_after_the_group_sigkill_failed_still_gets_sigkill():
+    from agent_loop import server as server_mod
+    for table_lost in (False, True):
+        for exit_lag in (0.0, 10.0):
+            for children in (1, 2, 5):
+                name = (table_lost, exit_lag, children)
+                runs, kills, alive, warnings, seconds = _stop_over_a_fake_ps(
+                    children, 0.2, None, table_lost=table_lost, look_fails=True, exit_lag=exit_lag)
+                killed = sorted(p for p, sig in kills if sig == server_mod._SIGKILL)
+                assert killed == list(range(20, 20 + children)) and not alive, (name, killed, alive)
+                assert warnings == [] and seconds <= server_mod.STOP_BUDGET, (name, warnings, seconds)
+
+
+def test_a_child_is_killed_at_the_next_round_after_one_failed_look_in_every_wait_after_the_grace():
+    for table_lost in (False, True):  # the reap wait, the launcher wait
+        for exit_lag in (0.0, 5.0):  # 0: the wait loop
+            times = []
+            _stop_over_a_fake_ps(2, 0.2, None, table_lost=table_lost, look_fails=True, exit_lag=exit_lag,
+                                 killed_at=times)
+            assert len(times) == 2 and max(times) < 12, (table_lost, exit_lag, times)
+
+
+def test_a_child_is_killed_after_a_failed_look_following_the_wait_for_a_launcher_that_exited_by_itself():
+    from agent_loop import server as server_mod
+    for die_lag in (0.0, 1.0):  # 1: the stop waits for a child that the retry killed
+        for children in (1, 2, 5):
+            runs, kills, alive, warnings, seconds = _stop_over_a_fake_ps(children, 0.2, 9.5, look_fails=14.9,
+                                                                         die_lag=die_lag)
+            assert not alive and warnings == [], (die_lag, children, alive, warnings)
+            assert seconds <= server_mod.STOP_BUDGET, (die_lag, children, seconds)
+
+
+def test_a_slow_ps_whose_look_before_sigterm_fails_sends_no_sigterm_and_the_children_still_get_sigkill():
+    from agent_loop import server as server_mod
+    for ps_cost in (2.2, 2.4):
+        for children in (1, 2):
+            killed, termed = [], []
+            _, _, alive, warnings, seconds = _stop_over_a_fake_ps(children, ps_cost, None, looks_fail_until=11.5,
+                                                                  killed_at=killed, termed_at=termed)
+            assert not alive and len(killed) == children and warnings == [], (ps_cost, alive, killed, warnings)
+            assert termed == [], (ps_cost, children, termed)
+            assert seconds <= server_mod.STOP_BUDGET, (ps_cost, children, seconds)
+
+
+def test_a_look_before_sigterm_that_hangs_does_not_leave_a_child_without_sigkill():
+    from agent_loop import server as server_mod
+    for children in (1, 2):
+        _, kills, alive, warnings, seconds = _stop_over_a_fake_ps(children, 0.0, 11.0, hang_until=10.5)
+        killed = sorted(p for p, sig in kills if sig == server_mod._SIGKILL)
+        assert killed == list(range(20, 20 + children)) and not alive, (children, killed, alive)
+        assert warnings == [] and seconds <= server_mod.STOP_BUDGET, (children, warnings, seconds)
+
+
+def test_looks_that_fail_for_ever_end_the_stop_in_its_budget_with_one_warning_and_no_sigkill():
+    from agent_loop import server as server_mod
+    for table_lost in (False, True):
+        runs, kills, alive, warnings, seconds = _stop_over_a_fake_ps(1, 0.2, None, table_lost=table_lost,
+                                                                     look_fails="ever")
+        assert seconds <= server_mod.STOP_BUDGET and alive == {20}, (table_lost, seconds, alive)
+        assert len(warnings) == 1 and "[20]" in warnings[0], (table_lost, warnings)
+        assert (20, server_mod._SIGKILL) not in kills, (table_lost, kills)
+
+
+def test_a_ps_just_under_two_and_a_half_seconds_leaves_no_child_without_sigkill():
+    from agent_loop import server as server_mod
+    for ps_cost, exits_at in ((1.0, 9.5), (2.0, 9.5), (2.4, 9.5), (2.4, None), (2.4, 7.5), (2.49, 7.0)):
+        for children in (1, 2, 5):
+            name = (ps_cost, exits_at, children)
+            runs, kills, alive, warnings, seconds = _stop_over_a_fake_ps(children, ps_cost, exits_at)
+            killed = sorted(p for p, sig in kills if sig == server_mod._SIGKILL)
+            assert killed == list(range(20, 20 + children)) and not alive, (name, killed, alive)
+            assert warnings == [] and seconds <= server_mod.STOP_BUDGET, (name, warnings, seconds)
+
+
+def test_a_ps_of_three_seconds_leaves_each_child_killed_or_named_in_the_warning():
+    from agent_loop import server as server_mod
+    for exits_at in (9.5, None):
+        for children in (1, 2, 5):
+            runs, kills, alive, warnings, seconds = _stop_over_a_fake_ps(children, 3.0, exits_at)
+            assert seconds <= server_mod.STOP_BUDGET, (exits_at, children, seconds)
+            assert not alive or (len(warnings) == 1 and all(str(p) in warnings[0] for p in alive)), (alive, warnings)
+            assert {p for p, sig in kills if sig == server_mod._SIGKILL} | alive == set(range(20, 20 + children)), kills
+
+
+def _stop_with_a_group_that_stays(look, child, table_lost=False, listed="t", exits_at=None, later="t"):
+    """Run `stop_tree` on a launcher that ignores SIGTERM, with one listed child. The launcher's exit shows from
+    second `exits_at`, or with None at the group's SIGKILL. `look` is what the read of the child's start time after
+    the group's SIGKILL gives, `later` what the reads after that one give. `child`: "dies" on its SIGKILL,
+    "gone" after that look, or "stays". The group table cannot be read with `table_lost`, until the launcher is reaped;
+    else a member runs until second 17.
+    Returns (seconds, second the launcher is reaped, seconds of the child's SIGKILLs, number of looks)."""
+    from agent_loop import server as server_mod
+    now, killed_at, reaped_at, looks, alive = [0.0], [], [], [], [True]
+    proc = _KillableLauncher(False, "KILL", lambda: now[0])
+
+    class Launcher:
+        pid = 10
+
+        @property
+        def returncode(self):
+            return proc.returncode
+
+        def poll(self):
+            if proc.poll() is not None and not reaped_at:
+                reaped_at.append(now[0])
+            return proc.returncode
+
+    def group_signal(p, sig):
+        if sig == server_mod._SIGKILL and not proc.exited:
+            proc.exited, proc.dies_at = True, now[0] if exits_at is None else exits_at
+
+    def start_times(pids):
+        looks.append(now[0])
+        if len(looks) != 2:
+            return {p: "t" if len(looks) == 1 else later for p in pids}
+        if child == "gone":
+            alive[0] = False
+        return {p: look for p in pids}
+
+    def kill(pid, sig):
+        if sig == server_mod._SIGKILL:
+            killed_at.append(now[0])
+            alive[0] = child != "dies"
+
+    def group_alive(pgid):
+        if table_lost:
+            return None if proc.returncode is None else False
+        return now[0] < 17.0
+    with mock.patch.object(server_mod, "_signal_group", group_signal):
+        server_mod.stop_tree(Launcher(), posix=True, posix_descendants=lambda pid: {20: listed},
+                             exit_code=lambda p, posix: 0 if proc.exited and now[0] >= proc.dies_at else None,
+                             start_times=start_times, kill=kill, pid_alive=lambda pid: alive[0],
+                             group_alive=group_alive, warn=lambda message: None,
+                             sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0])
+    return now[0], reaped_at[0], killed_at, len(looks)
+
+
+def test_a_group_member_is_waited_for_whether_or_not_a_child_still_needs_its_sigkill():
+    for name, child, kills in (("the child is gone after the failed look", "gone", []),
+                               ("the child gets its SIGKILL at the next round", "dies", [10.25])):
+        seconds, _, killed_at, _ = _stop_with_a_group_that_stays(None, child)
+        assert [round(t, 2) for t in killed_at] == kills and 17 <= seconds < 18, (name, seconds, killed_at)
+    seconds, _, killed_at, _ = _stop_with_a_group_that_stays(None, "dies", table_lost=True, exits_at=17.0)
+    assert [round(t, 2) for t in killed_at] == [10.05] and 17 <= seconds < 18, ("table lost", seconds, killed_at)
+
+
+def test_a_child_that_needs_no_sigkill_gets_no_further_look_and_the_launcher_wait_is_not_cut():
+    for name, look, child, listed, looks in (("it got SIGKILL", "t", "dies", "t", 2),
+                                             ("it got SIGKILL and is still there", "t", "stays", "t", 3),
+                                             ("it is gone after the failed look", None, "gone", "t", 2),
+                                             ("its PID is reused", "u", "stays", "t", 2),
+                                             ("its start time was unreadable when listed", "t", "stays", None, 0)):
+        seconds, reaped, _, seen = _stop_with_a_group_that_stays(look, child, table_lost=True, listed=listed,
+                                                                 exits_at=18.0)
+        assert 18 <= reaped < 19 and seen == looks, (name, reaped, seen)
+        assert (18 <= seconds < 19) if child != "stays" else 20 <= seconds < 20.1, (name, seconds)
+
+
+def test_the_last_wait_does_not_wait_for_a_reused_pid_or_one_never_readable():
+    from agent_loop import server as server_mod
+    for name, later, listed, looks in (("reused", "u", "t", 2), ("unreadable when listed", "t", None, 0)):
+        now, seen = [0.0], []
+
+        def start_times(pids):
+            seen.append(now[0])
+            return {p: "t" if len(seen) == 1 else later for p in pids}
+        with mock.patch.object(server_mod, "_signal_group", lambda p, sig: None):
+            server_mod.stop_tree(_UnreapedProc(), posix=True, exit_code=lambda p, posix: 0 if now[0] >= 2 else None,
+                                 posix_descendants=lambda pid: {20: listed}, kill=lambda pid, sig: None,
+                                 pid_alive=lambda pid: True, group_alive=lambda pgid: False, start_times=start_times,
+                                 warn=lambda message: None, sleep=lambda s: now.__setitem__(0, now[0] + s),
+                                 clock=lambda: now[0])
+        # the launcher exits by itself at second 2, so the wait for the tree ends at 12: nothing is waited for after it
+        assert 12 <= now[0] < 13 and len(seen) == looks, (name, now, seen)
+
+
+def test_a_pid_reused_between_a_failed_look_and_the_retry_gets_no_sigkill():
+    _, _, killed_at, looks = _stop_with_a_group_that_stays(None, "stays", later="u")
+    assert killed_at == [] and looks == 3, (killed_at, looks)
+
+
+def test_a_pid_seen_with_another_start_time_once_gets_no_signal_even_when_the_listed_one_is_read_again():
+    from agent_loop import server as server_mod
+    kills = []
+    _stop_in_a_world(listed=(20, 21), start_time=lambda pid, n: "u" if pid == 20 and n == 2 else "t", kills=kills,
+                     alive_kids=True)
+    term, kill = int(server_mod.signal.SIGTERM), int(server_mod._SIGKILL)
+    assert kills == [(21, term), (21, kill), (21, kill)], kills  # SIGKILL after the grace and for the survivors
+
+
+def _stop_with_fake_looks(read, listed="t", exits_at=None, alive=lambda pid, now: True,
+                          exit_lag=0.0, dies=True, warnings=None):
+    """Run `stop_tree` on a launcher that ignores SIGTERM, or with `exits_at` exits then, with children 20 and 21 that
+    die on SIGKILL, unless `dies` is False. The launcher's exit shows `exit_lag` seconds after the
+    group's SIGKILL. `read(n, pid, now)` is what look `n` (from 0, the one before SIGTERM) reads for `pid`.
+    `warnings`, when given, collects the warnings.
+    Returns (looks as (second, pids), signals to the children as (second, pid, signal), seconds)."""
+    from agent_loop import server as server_mod
+    now, looks, signals, killed = [0.0], [], [], set()
+    proc = _KillableLauncher(False, "KILL", lambda: now[0])
+
+    def group_signal(p, sig):
+        if sig == server_mod._SIGKILL:
+            proc.exited, proc.dies_at = True, now[0] + exit_lag
+
+    def exit_code(p, posix):
+        gone = proc.exited and now[0] >= proc.dies_at or exits_at is not None and now[0] >= exits_at
+        return 0 if gone else None
+
+    def start_times(pids):
+        looks.append((round(now[0], 2), list(pids)))
+        return {p: read(len(looks) - 1, p, now[0]) for p in pids}
+
+    def kill(pid, sig):
+        signals.append((round(now[0], 2), pid, int(sig)))
+        if sig == server_mod._SIGKILL:
+            killed.add(pid)
+    with mock.patch.object(server_mod, "_signal_group", group_signal):
+        server_mod.stop_tree(proc, posix=True, posix_descendants=lambda pid: {20: listed, 21: listed},
+                             exit_code=exit_code, start_times=start_times, kill=kill,
+                             pid_alive=lambda pid: not (dies and pid in killed) and alive(pid, now[0]),
+                             group_alive=lambda pgid: False, warn=[].append if warnings is None else warnings.append,
+                             sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0])
+    return looks, signals, now[0]
+
+
+def test_a_child_whose_look_before_sigterm_failed_gets_no_sigterm_and_then_sigkill():
+    from agent_loop import server as server_mod
+    term, kill = int(server_mod.signal.SIGTERM), int(server_mod._SIGKILL)
+    both = [(10.0, 20, kill), (10.0, 21, kill)]
+    later = [(10.25, 20, kill), (10.25, 21, kill)]
+    for name, read, options, signals, looks in (
+            ("no look failed", lambda n, p, now: "t", {}, [(0, 20, term), (0, 21, term)] + both, [0, 10]),
+            ("both failed", lambda n, p, now: None if n == 0 else "t", {}, both, [0, 10]),
+            ("one failed", lambda n, p, now: None if n == 0 and p == 20 else "t", {}, [(0, 21, term)] + both, [0, 10]),
+            ("failed again after the wait", lambda n, p, now: None if n < 2 else "t", {}, later, [0, 10, 10.25]),
+            ("reused after the failed look", lambda n, p, now: None if n == 0 else "u", {}, [], [0, 10]),
+            ("gone after the failed look", lambda n, p, now: None, {"alive": lambda pid, now: False}, [], [0, 10]),
+            ("unreadable when listed", lambda n, p, now: "t", {"listed": None}, [(0, 20, term), (0, 21, term)], [])):
+        warnings = []
+        seen, sent, _ = _stop_with_fake_looks(read, warnings=warnings, **options)
+        assert sent == signals and [t for t, _ in seen] == looks, (name, sent, seen)
+        assert len(warnings) == (name == "unreadable when listed"), (name, warnings)
+
+
+def test_looks_that_fail_for_the_whole_grace_end_in_sigkill_with_no_sigterm():
+    from agent_loop import server as server_mod
+    kill = int(server_mod._SIGKILL)
+    looks, signals, seconds = _stop_with_fake_looks(lambda n, p, now: None if now < 10 else "t")
+    assert looks == [(0, [20, 21]), (10, [20, 21])], looks
+    assert signals == [(10.0, 20, kill), (10.0, 21, kill)] and 10 <= seconds < 11, (signals, seconds)
+    # nor in the waits after the grace, for children that are still there after their SIGKILL
+    _, signals, _ = _stop_with_fake_looks(lambda n, p, now: None if now < 10 else "t", exit_lag=1.0, dies=False)
+    assert signals and {sig for _, _, sig in signals} == {kill}, signals
+
+
+def test_a_launcher_that_exits_at_once_after_a_failed_look_leaves_its_children_no_sigterm_and_a_sigkill():
+    from agent_loop import server as server_mod
+    looks, signals, seconds = _stop_with_fake_looks(lambda n, p, now: None if n == 0 else "t", exits_at=0.0001)
+    kill = int(server_mod._SIGKILL)
+    assert looks == [(0, [20, 21]), (10.05, [20, 21])], looks
+    assert signals == [(10.05, 20, kill), (10.05, 21, kill)], signals
+    assert seconds <= server_mod.STOP_BUDGET, seconds
+
+
+def test_a_group_seen_gone_is_asked_once_more_after_the_childrens_sigkill_and_killed_if_left():
+    from agent_loop import server as server_mod
+    for name, child, second, member_until, group_kills in (
+            ("member, no child", False, True, 0.0, 1), ("cannot tell, no child", False, None, 0.0, 1),
+            ("member, child", True, True, 0.0, 1), ("member slow to die", False, True, 8.0, 1),
+            ("really gone, no child", False, False, 0.0, 0), ("really gone, child", True, False, 0.0, 0)):
+        now, events = [0.0], []
+
+        def group_signal(p, sig):
+            if sig == server_mod._SIGKILL:
+                events.append("group")
+
+        def group_alive(pgid):
+            first = "child" not in events if child else "ask" not in events
+            events.append("ask")
+            if first:
+                return False
+            return second if "group" not in events else now[0] < member_until
+
+        def kill(pid, sig):
+            if sig == server_mod._SIGKILL:
+                events.append("child")
+        with mock.patch.object(server_mod, "_signal_group", group_signal):
+            server_mod.stop_tree(_UnreapedProc(), posix=True, exit_code=lambda p, posix: 0 if now[0] >= 1 else None,
+                                 posix_descendants=lambda pid: {20: "t"} if child else {}, kill=kill,
+                                 pid_alive=lambda pid: "child" not in events, group_alive=group_alive,
+                                 start_times=lambda pids: {p: "t" for p in pids}, warn=lambda message: None,
+                                 sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0])
+        assert events.count("group") == group_kills, (name, events)
+        if child:
+            after = events[events.index("child"):]
+            assert after[:3] == ["child", "ask"] + ["group"] * group_kills, (name, after)
+        assert now[0] >= member_until, (name, now)
+
+
+def test_a_group_seen_running_gets_one_sigkill_before_the_childs_also_if_the_next_check_says_gone():
+    from agent_loop import server as server_mod
+    for name, child in (("no child", False), ("a child that still runs", True)):
+        now, events, late = [0.0], [], []
+
+        def group_signal(p, sig):
+            if sig == server_mod._SIGKILL:
+                events.append("group")
+
+        def group_alive(pgid):  # the checks from second 11 on: the wait's last one, then one wrong "gone"
+            if "group" in events:
+                return False
+            if now[0] >= 11:
+                late.append(now[0])
+            return len(late) != 2
+
+        def kill(pid, sig):
+            if sig == server_mod._SIGKILL:
+                events.append("child")
+        with mock.patch.object(server_mod, "_signal_group", group_signal):
+            server_mod.stop_tree(_UnreapedProc(), posix=True, exit_code=lambda p, posix: 0 if now[0] >= 1 else None,
+                                 posix_descendants=lambda pid: {20: "t"} if child else {}, kill=kill,
+                                 pid_alive=lambda pid: "child" not in events, group_alive=group_alive,
+                                 start_times=lambda pids: {p: "t" for p in pids}, warn=lambda message: None,
+                                 sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0])
+        assert events == ["group"] + ["child"] * child, (name, events)
+
+
+def test_a_group_that_got_sigkill_is_not_signalled_again():
+    from agent_loop import server as server_mod
+    sent = []
+    with mock.patch.object(server_mod, "_signal_group", lambda p, sig: sent.append(int(sig))):
+        now = [0.0]
+        server_mod.stop_tree(_UnreapedProc(), posix=True, exit_code=lambda p, posix: 0 if now[0] >= 1 else None,
+                             posix_descendants=lambda pid: {}, group_alive=lambda pgid: True,
+                             warn=lambda message: None, sleep=lambda s: now.__setitem__(0, now[0] + s),
+                             clock=lambda: now[0])
+    assert sent.count(int(server_mod._SIGKILL)) == 1, sent
 
 
 _LAUNCH_ROWS = {  # os.name, os.waitid there, sys.platform, C library waitid there, refused
@@ -2996,7 +3452,7 @@ def test_the_posix_descendant_walk_reads_each_start_time_with_the_parent_link():
             (root / rel).write_text(text)
         with mock.patch.object(server_mod, "Path", lambda *p: root.joinpath(*(part.lstrip("/") for part in p))):
             assert server_mod._posix_descendants(10) == {11: "22", 12: None}
-            assert server_mod._posix_start_time(11) == "22"  # the same field as the later check reads
+            assert server_mod._posix_start_times([11]) == {11: "22"}  # the same field as the later check reads
 
 
 def test_the_process_table_is_read_from_a_ps_that_takes_the_rest_of_a_column_argument_as_its_header():
@@ -3212,7 +3668,8 @@ def _stop_in_a_world(*, dies=None, reap=1e9, table_lost=1e9, member_until=1e9, r
     fake_os = SimpleNamespace(name="posix", killpg=killpg, kill=kill, waitid=waitid)
     with mock.patch.object(server_mod, "os", fake_os):
         server_mod.stop_tree(proc, posix=True, group_alive=group_alive, posix_descendants=descendants,
-                             pid_alive=lambda pid: alive_kids, start_time=read_start_time,
+                             pid_alive=lambda pid: alive_kids,
+                             start_times=lambda pids: {p: read_start_time(p) for p in pids},
                              kill=lambda pid, sig: kills is None or kills.append((pid, int(sig))),
                              warn=lambda message: warns.append(message),
                              sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0])
@@ -3249,8 +3706,8 @@ def test_a_listed_descendant_whose_pid_is_reused_during_the_stop_gets_no_signal_
     from agent_loop import server as server_mod
     kill_sig = int(server_mod._SIGKILL)
     for name, exits_on_term in (("right after the listing", False),
-                                ("while the second one is checked for SIGKILL", False),
-                                ("in the group check before the last SIGKILL", True)):
+                                ("right before the look for SIGKILL reads the table", False),
+                                ("in the loop's last group check", True)):
         now, reused, sent, late_checks, world = [0.0], set(), [], [], {"dead": False}
 
         def descendants(pid):
@@ -3260,22 +3717,22 @@ def test_a_listed_descendant_whose_pid_is_reused_during_the_stop_gets_no_signal_
             return listed
 
         def start_time(pid):
-            read = "t1" if pid in reused else "t0"
-            if name == "while the second one is checked for SIGKILL" and pid == 21 and now[0] >= 10:
+            if name == "right before the look for SIGKILL reads the table" and now[0] >= 10:
                 reused.add(20)
-            return read
+            return "t1" if pid in reused else "t0"
 
         def group_alive(pgid):
             if now[0] >= 10:
                 late_checks.append(now[0])
-                if name == "in the group check before the last SIGKILL" and len(late_checks) == 2:
+                if name == "in the loop's last group check" and len(late_checks) == 1:
                     reused.add(20)
             return True
 
         def group_signal(proc, sig):
             world["dead"] = world["dead"] or exits_on_term or sig == server_mod._SIGKILL
         with mock.patch.object(server_mod, "_signal_group", group_signal):
-            server_mod.stop_tree(_UnreapedProc(), posix=True, posix_descendants=descendants, start_time=start_time,
+            server_mod.stop_tree(_UnreapedProc(), posix=True, posix_descendants=descendants,
+                                 start_times=lambda pids: {p: start_time(p) for p in pids},
                                  exit_code=lambda p, posix: 0 if world["dead"] else None, group_alive=group_alive,
                                  pid_alive=lambda pid: True, kill=lambda pid, sig: sent.append((pid, int(sig), pid in reused)),
                                  sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0])
