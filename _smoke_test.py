@@ -11472,7 +11472,7 @@ def _tls_in_tls(now, shake=0, reads=0, writes=0, step=1.0):
         def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
             return SyncStream(SimpleNamespace(settimeout=lambda t: None, close=sock.close))
 
-    transport = httpx.HTTPTransport(trust_env=False)
+    transport = httpx.HTTPTransport(verify=deadline._ssl_context(), trust_env=False)
     transport._pool._network_backend = Backend()
     deadline.cut_sockets(transport)
     limit = deadline._Limit()
@@ -11608,7 +11608,7 @@ def test_plain_and_single_tls_streams_keep_their_timeouts():
         def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
             return SyncStream(plain)
 
-    transport = httpx.HTTPTransport(trust_env=False)
+    transport = httpx.HTTPTransport(verify=deadline._ssl_context(), trust_env=False)
     transport._pool._network_backend = Backend()
     deadline.cut_sockets(transport)
     with mock.patch.object(deadline, "_clock", lambda: 100.0):  # a read sets the time left, on this clock
@@ -11622,18 +11622,50 @@ def test_cut_sockets_fails_loudly_without_httpcores_tls_in_tls_stream():
     import httpx
     from httpcore._backends import sync
     from agent_loop import deadline
-    transport = httpx.HTTPTransport(trust_env=False)
+    transport = httpx.HTTPTransport(verify=deadline._ssl_context(), trust_env=False)
     with mock.patch.dict(sync.__dict__):
         del sync.__dict__["TLSinTLSStream"]
         _fails_with(ImportError, lambda: deadline.cut_sockets(transport))
 
 
-def test_limit_transport_takes_no_certificates_from_the_environment():
-    """Fails on trust_env=True: httpx then loads SSL_CERT_FILE as the transport is made."""
+def test_the_limit_and_deadline_transports_take_no_certificates_from_the_environment():
+    """Fails on trust_env=True: httpx then loads SSL_CERT_FILE as the context is built."""
     from agent_loop import deadline
     missing = os.path.join(os.path.dirname(os.path.abspath(__file__)), "no-such-cert.pem")
-    with mock.patch.dict(os.environ, {"SSL_CERT_FILE": missing}):
-        deadline.LimitTransport().close()
+    for name, make in (("limit", deadline.LimitTransport), ("deadline", deadline.DeadlineTransport)):
+        deadline._ssl_context.cache_clear()  # a context built earlier would hide what this one reads
+        with mock.patch.dict(os.environ, {"SSL_CERT_FILE": missing}):
+            try:
+                make().close()
+            except OSError as exc:
+                raise AssertionError(f"{name}: read SSL_CERT_FILE") from exc
+
+
+def test_all_transports_share_one_ssl_context_that_checks_certificates():
+    import ssl
+    from agent_loop import deadline
+    deadline._ssl_context.cache_clear()
+    real, built = ssl.create_default_context, []
+
+    def create(*args, **kwargs):
+        built.append(real(*args, **kwargs))
+        return built[-1]
+    with mock.patch.object(ssl, "create_default_context", create):
+        transports = [make() for make in (deadline.LimitTransport, deadline.DeadlineTransport) * 3]
+    assert len(built) == 1, len(built)
+    used = [getattr(t, "_inner", t)._pool._ssl_context for t in transports]
+    assert all(context is built[0] for context in used), used
+    assert built[0].verify_mode == ssl.CERT_REQUIRED and built[0].check_hostname is True
+
+
+def test_importing_the_deadline_module_builds_no_ssl_context():
+    code = ("import ssl\n"
+            "def refuse(*args, **kwargs): raise SystemExit('a context was built at import')\n"
+            "ssl.create_default_context = refuse\n"
+            "import agent_loop.deadline\n")
+    done = subprocess.run([sys.executable, "-c", code], cwd=os.path.dirname(os.path.abspath(__file__)),
+                          capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr
 
 
 def test_a_network_error_at_the_deadline_is_an_attempt_timeout():
@@ -11702,7 +11734,7 @@ def _slow_writer(kind, now, seconds):
             transport = deadline.LimitTransport()
             transport._limit.start(1000)
         else:
-            transport = httpx.HTTPTransport(trust_env=False)
+            transport = httpx.HTTPTransport(verify=deadline._ssl_context(), trust_env=False)
             deadline.cut_sockets(transport)
             limit = deadline._Limit()
             limit.start(1000)
@@ -11801,7 +11833,7 @@ def test_a_tls_socket_with_no_time_left_wants_more_and_that_is_a_timeout():
         first = sock
         if kind != "TLS in TLS":
             first = SimpleNamespace(settimeout=lambda t: None, close=lambda: closed.append(True))
-        transport = httpx.HTTPTransport(trust_env=False)
+        transport = httpx.HTTPTransport(verify=deadline._ssl_context(), trust_env=False)
         transport._pool._network_backend = SimpleNamespace(connect_tcp=lambda *a, **k: SyncStream(first))
         deadline.cut_sockets(transport)
         stream = transport._pool._network_backend.connect_tcp("127.0.0.1", 443, timeout=3)

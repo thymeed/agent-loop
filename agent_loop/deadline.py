@@ -1,6 +1,7 @@
 """The deadline of the eval attempt in progress: every wait inside an attempt is cut at it."""
 
 import contextlib
+import functools
 import ipaddress
 import socket
 import ssl
@@ -402,6 +403,14 @@ def cut_sockets(transport: httpx.HTTPTransport) -> None:
     pool._network_backend = _DeadlineBackend(_WholeStepBackend(pool._network_backend))
 
 
+@functools.cache
+def _ssl_context() -> ssl.SSLContext:
+    """The one TLS context of this module's transports, built at first use: loading the certificates takes about
+    0.16 s on a CI runner. It takes no certificates from the environment. httpcore sets the same ALPN list on it
+    at every TLS connect."""
+    return httpx.create_ssl_context(trust_env=False)
+
+
 class DeadlineTransport(httpx.BaseTransport):
     """An httpx transport that cuts a request at the attempt's deadline: it refuses to send once the
     deadline has passed, lowers the request's timeouts to the time left, and stops a streamed reply
@@ -409,7 +418,8 @@ class DeadlineTransport(httpx.BaseTransport):
 
     def __init__(self, inner: httpx.BaseTransport | None = None):
         if inner is None:
-            inner = httpx.HTTPTransport(trust_env=False)  # as the clients it serves: nothing from the environment
+            # as the clients it serves: no certificates or proxy from the environment
+            inner = httpx.HTTPTransport(verify=_ssl_context(), trust_env=False)
             cut_sockets(inner)
         self._inner = inner
 
@@ -550,10 +560,10 @@ def limit_sockets(transport: httpx.HTTPTransport, limit: _Limit, look_up=_resolv
 class LimitTransport(httpx.HTTPTransport):
     """An httpx transport for short local requests: a request's timeout holds for all of it, from the name lookup
     to the last read of the body, not for each step. One request at a time. It does not read the attempt's
-    deadline: the caller passes a timeout already cut to it. Nothing is taken from the environment."""
+    deadline: the caller passes a timeout already cut to it. No certificates or proxy are taken from the environment."""
 
     def __init__(self):
-        super().__init__(trust_env=False)
+        super().__init__(verify=_ssl_context(), trust_env=False)
         self._limit = _Limit()
         # not in limit_sockets: a transport that went through cut_sockets has this wrapper already
         self._pool._network_backend = _WholeStepBackend(self._pool._network_backend)
