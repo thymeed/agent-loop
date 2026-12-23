@@ -84,10 +84,13 @@ On POSIX the launcher is not reaped until its stop is done (the one exception is
 stay reserved and the signals to its process group, also after it exited, cannot reach a stranger's group. Processes
 that left the group are stopped too, but only while the launcher is still running (once it exited they lose their parent
 link). Each of them gets SIGTERM, and SIGKILL if it is still running after the wait, but only while its start time (from
-`/proc`, else `ps`) is still the one read when it was listed; when the start time could not be read, it gets SIGTERM but
-no SIGKILL. A listed process that got no SIGKILL of its own because its start time could not be read, and that is still
-running at the end, is reported on stderr. A process group with a member still running after the wait gets SIGKILL too,
-whether or not the launcher has exited. Zombies of the group do not count as members when waiting.
+`/proc`, else `ps`) is still the one read when it was listed. When the start time could not be read at the listing, it
+gets SIGTERM but no SIGKILL; a read that fails right before SIGTERM means no SIGTERM for that process. A later read that
+fails before SIGKILL is tried again until the stop ends: in every later wait if the launcher outlived the wait after
+SIGTERM, else only in the last one. A listed process that got no SIGKILL of its own because its start time could not be
+read, and that is still running at the end, is reported on stderr. A process group with a member still running after the
+wait gets SIGKILL too, whether or not the launcher has exited. Zombies of the group do not count as members when
+waiting.
 
 If the process table (`/proc` or `ps`) cannot be read, an exited launcher cannot be told from a running member, so the
 group gets SIGKILL and the launcher is reaped right after it, during the stop: as soon as the wait for the group finds

@@ -170,8 +170,9 @@ _SIGKILL = getattr(signal, "SIGKILL", 9)  # Windows has no SIGKILL; only the POS
 EXIT_WAIT = 10.0  # seconds to wait for the whole tree to exit, so its GPU memory is free again
 PS_TIMEOUT = 10.0  # the longest one `ps` call may take
 STOP_BUDGET = 20.0  # the longest the whole of stop_tree may take, `ps` calls included
-# Part of the stop budget kept back from the wait for the tree, so that listed processes still running can be checked
-# and get SIGKILL.
+# Part of the stop budget kept back from the wait for the tree while no SIGKILL has gone out, so that listed processes
+# can still be checked and get one. It counts from the start of the stop, so a slow listing shortens the time between
+# SIGTERM and SIGKILL. It leaves room for that loop's last group check and one look: `ps` calls just under 2.5 s each.
 KILL_RESERVE = 5.0
 # What stopping a server this object started can cost at worst: the stop budget, the exit wait, the
 # last port check of that wait (1 s; it may start right at the wait's end) and a second to spare. Kept
@@ -313,20 +314,17 @@ def _exit_code(proc, posix: bool | None = None) -> int | None:
     return -status if code in (_CLD_KILLED, _CLD_DUMPED) else status
 
 
-def _posix_descendants(pid: int) -> dict[int, str | None] | None:
-    """The processes `pid` started, and theirs, as {pid: start time}, from the parent links; None when they cannot
-    be read. Each start time (None when unreadable) comes from the same read as the parent link, so it is that
-    process's own also when its PID is reused right after; it is written as `_posix_start_time` gives it."""
-    parents: dict[int, int] = {}
-    started: dict[int, str | None] = {}
+def _posix_process_table() -> dict[int, tuple[int, str | None]] | None:
+    """Every process as {pid: (parent, start time)}, from one read; None when it cannot be read or comes back empty,
+    since a real table holds at least this process. A start time is None when unreadable."""
+    table: dict[int, tuple[int, str | None]] = {}
     try:
         if Path("/proc/self/stat").exists():
             for entry in Path("/proc").iterdir():
                 if entry.name.isdigit():
                     try:  # the command name sits in parentheses and may hold spaces: split after the last one
                         rest = (entry / "stat").read_text().rpartition(")")[2].split()
-                        parents[int(entry.name)] = int(rest[1])
-                        started[int(entry.name)] = rest[19] if len(rest) > 19 else None
+                        table[int(entry.name)] = (int(rest[1]), rest[19] if len(rest) > 19 else None)
                     except (OSError, IndexError, ValueError):  # exited while we looked
                         continue
         else:
@@ -339,34 +337,35 @@ def _posix_descendants(pid: int) -> dict[int, str | None] | None:
                 return None
             for line in out.stdout.splitlines():
                 child, parent, *when = line.split(None, 2)
-                parents[int(child)] = int(parent)
-                started[int(child)] = when[0].strip() if when else None
+                table[int(child)] = (int(parent), when[0].strip() if when else None)
     except (OSError, subprocess.TimeoutExpired, ValueError):
         return None
-    if not parents:  # a real table holds at least this process
+    return table or None
+
+
+def _posix_descendants(pid: int) -> dict[int, str | None] | None:
+    """The processes `pid` started, and theirs, as {pid: start time}, from the parent links; None when they cannot
+    be read. Each start time (None when unreadable) comes from the same read as the parent link, so it is that
+    process's own also when its PID is reused right after; it is written as `_posix_start_times` gives it."""
+    table = _posix_process_table()
+    if table is None:
         return None
     found, todo = [], [pid]
     while todo:
         current = todo.pop()
-        kids = [c for c, parent in parents.items() if parent == current and c != pid and c not in found]
+        kids = [c for c, (parent, _) in table.items() if parent == current and c != pid and c not in found]
         found += kids
         todo += kids
-    return {p: started[p] for p in found}
+    return {p: table[p][1] for p in found}
 
 
-def _posix_start_time(pid: int) -> str | None:
-    """When `pid` started, which tells it from a later process with the same PID; None when it cannot be read."""
-    try:
-        if Path("/proc/self/stat").exists():  # field 22; the split is after the command name, field 2
-            return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[19]
-        timeout = _ps_timeout()
-        if timeout <= 0:
-            return None
-        out = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True,
-                             errors="replace", timeout=timeout)
-    except (OSError, IndexError, subprocess.TimeoutExpired):
-        return None
-    return (out.stdout.strip() or None) if out.returncode == 0 else None
+def _posix_start_times(pids) -> dict[int, str | None]:
+    """When each of `pids` started, which tells it from a later process with the same PID, from one read of the
+    process table; None for one that cannot be read. No pids, no read."""
+    if not pids:
+        return {}
+    table = _posix_process_table() or {}
+    return {p: table[p][1] if p in table else None for p in pids}
 
 
 def _kill_pid(pid: int, sig) -> None:
@@ -445,22 +444,23 @@ def _stop_job(proc, exited: bool, jobs, sleep, clock, warn, stop_end) -> None:
     proc.job, proc.job_closed = None, True
 
 
-def _kill_group_and_reap(proc, sleep, clock, end, then=None) -> bool:
+def _kill_group_and_reap(proc, sleep, clock, end, then=None, again=lambda: None) -> bool:
     """SIGKILL to the launcher's group while the unreaped launcher still holds its ID, then reap the launcher,
-    waiting at most until `end` for it to exit. `then`, when given, runs between the signal and the wait. True once
-    it is reaped: from then on the group ID may be a stranger's."""
+    waiting at most until `end` for it to exit. `then`, when given, runs between the signal and the wait, and `again`
+    on each round of the wait. True once it is reaped: from then on the group ID may be a stranger's."""
     _signal_group(proc, _SIGKILL)
     if then:
         then()
     while proc.poll() is None and clock() < end:
         sleep(min(0.05, max(0.0, end - clock())))
+        again()
     return proc.returncode is not None
 
 
 def stop_tree(proc, *, jobs=_JOBS, group_alive=_group_alive,
               posix_descendants=_posix_descendants, pid_alive=_pid_alive, kill=_kill_pid,
               posix: bool | None = None, sleep=time.sleep, clock=time.monotonic, warn=_warn,
-              exit_code=_exit_code, start_time=_posix_start_time) -> None:
+              exit_code=_exit_code, start_times=_posix_start_times) -> None:
     """Stop the process and the processes it started, and wait until all of them have exited.
 
     Waiting for the root alone is not enough: a model server's engine is a grandchild that can still
@@ -488,9 +488,17 @@ def stop_tree(proc, *, jobs=_JOBS, group_alive=_group_alive,
     table is lost after that SIGKILL it gets a second one right before the launcher is reaped.
 
     The whole stop takes at most STOP_BUDGET (20 s), `ps` calls included: every wait ends at the sooner of its own end
-    and the budget's end, each `ps` call is cut to the budget left, and none runs once it is spent. When no SIGKILL has
-    gone out by the end of the grace and processes were listed, the wait for the tree also ends KILL_RESERVE before the
-    budget does."""
+    and the budget's end, each `ps` call is cut to the budget left, and none runs once it is spent. The wait for the
+    tree ends KILL_RESERVE before the budget does when processes were listed and no SIGKILL has gone out.
+
+    When the group got no SIGKILL because it was found gone, it is asked once more after the descendants' SIGKILL, and
+    gets one if it is not gone. A listed descendant that the look before SIGTERM could not confirm gets no SIGTERM;
+    SIGKILL after the wait still follows if a later look matches.
+
+    A listed process that still runs and got no SIGKILL because a look at its start time failed gets another look, and
+    SIGKILL if it matches, on each round of the later waits: all of them when the grace ended without the launcher's
+    exit, else only the last one. The warning is for those that still run and got no SIGKILL because their start time
+    could not be read."""
     stop_end = clock() + STOP_BUDGET
     global _ps_until, _ps_clock
     old_ps_until, old_ps_clock = _ps_until, _ps_clock
@@ -532,49 +540,69 @@ def stop_tree(proc, *, jobs=_JOBS, group_alive=_group_alive,
             if reaped_elsewhere():
                 return False
             if reap:
-                ours[0] = _kill_group_and_reap(proc, sleep, clock, min(clock() + 10, stop_end), then)
+                end = min(clock() + 10, stop_end)
+                ours[0] = _kill_group_and_reap(proc, sleep, clock, end, then, again)
             else:
                 _signal_group(proc, sig)
             return True
 
-        def exit_wait(limit):  # does not reap: see `_exit_code`
+        def exit_wait(limit, each=lambda: None):  # does not reap: see `_exit_code`
             end = min(clock() + limit, stop_end)
             while True:
                 seen = exit_code(proc, True) is not None
                 if seen or clock() >= end:
                     return seen
                 sleep(min(0.05, max(0.0, end - clock())))
+                each()
 
         if reaped_elsewhere():  # its group ID may be a stranger's now, and so may the listed PIDs
             started = {}
         tree = list(started)
-        # asked right before each signal to a single process: its PID may be reused at any moment of the stop
+        # looked at right before the signals to single processes: a PID may be reused at any moment of the stop
         unread = set()  # listed with a start time that some look could not read
         reused = set()  # read with another start time once: not ours, whatever a later look says
         sent_kill = set()
 
-        def same(p):
-            if started[p] is None:
-                return False
-            now = start_time(p)
-            if now is None:
-                unread.add(p)
-            elif now != started[p]:
-                reused.add(p)
-            return now == started[p]
+        def still_listed(pids):
+            """Those of `pids` that are still the listed process, from one look at their start times."""
+            asked = [p for p in pids if started[p] is not None and p not in reused]
+            now = start_times(asked) if asked else {}
+            for p in asked:
+                if now[p] is None:
+                    unread.add(p)
+                elif now[p] != started[p]:
+                    reused.add(p)
+            return [p for p in asked if now[p] == started[p]]
 
         def kill_same(pids):
-            for p in pids:
-                if same(p):
-                    kill(p, _SIGKILL)
-                    sent_kill.add(p)
+            same = still_listed(pids)
+            for p in same:
+                kill(p, _SIGKILL)
+                sent_kill.add(p)
+            return same
+
+        def needs_kill(p):
+            """True while `p`, listed with a start time, still runs, got no SIGKILL and is not known to be reused."""
+            return started[p] is not None and p not in sent_kill | reused and pid_alive(p)
+
+        def retry():
+            """SIGKILL, after one look, to those that still need it; no look if there are none. Returns the matches."""
+            return kill_same([p for p in tree if needs_kill(p)])
+
+        grace_over = False  # the grace ended without the launcher's exit: every wait from then on retries
+
+        def again():
+            if grace_over:
+                retry()
 
         signal_group(signal.SIGTERM)
+        same = still_listed(tree)
         for pid in tree:
-            if started[pid] is None or same(pid):  # an unreadable start time still gets SIGTERM, never SIGKILL
+            if started[pid] is None or pid in same:  # an unreadable start time still gets SIGTERM, never SIGKILL
                 kill(pid, signal.SIGTERM)
         killed = sigkilled = False  # `killed`: SIGKILL came from `_kill_group_and_reap`; `sigkilled`: from either
         if not exited and not exit_wait(10):  # SIGTERM was not enough
+            grace_over = True
             if group_alive(proc.pid) is None:
                 # The table cannot be read: kill the group while its ID is still ours, then the listed processes, before
                 # the wait for the launcher can spend the budget, and reap it.
@@ -586,7 +614,7 @@ def stop_tree(proc, *, jobs=_JOBS, group_alive=_group_alive,
                 signal_group(_SIGKILL)
                 # not listed again: a child in its own session loses its parent link once the launcher is gone
                 kill_same(tree)
-                exit_wait(10)
+                exit_wait(10, again)
         end = min(clock() + EXIT_WAIT, stop_end - KILL_RESERVE if tree and not sigkilled else stop_end)
         while True:
             alive = group_alive(proc.pid)
@@ -601,14 +629,20 @@ def stop_tree(proc, *, jobs=_JOBS, group_alive=_group_alive,
             if (alive is False and not any(pid_alive(p) for p in tree)) or clock() >= end:
                 break
             sleep(min(0.25, max(0.0, end - clock())))
-        survivors = [p for p in tree if pid_alive(p) and same(p)]  # out of the group, or ignoring SIGTERM
+            again()
         reaped_elsewhere()  # warns also when no group signal is left to send
         # A second SIGKILL changes nothing. The first goes out also when the launcher exited: its group ID is still ours.
-        stubborn = not sigkilled and group_left() and signal_group(_SIGKILL)
-        kill_same(survivors)  # asks `same` again: the group check and the signal above take time
+        stubborn = not sigkilled and alive is not False and signal_group(_SIGKILL)  # None (cannot tell) counts as left
+        # out of the group, or ignoring SIGTERM
+        survivors = kill_same([p for p in tree if pid_alive(p)])
+        # one "gone" may be wrong (a scan of the process table is no snapshot): ask again if the group got no SIGKILL
+        if not sigkilled and not stubborn:
+            stubborn = group_left() and signal_group(_SIGKILL)
         end = min(clock() + 10, stop_end)
-        while ((stubborn and group_left()) or any(pid_alive(p) for p in survivors)) and clock() < end:
+        while ((stubborn and group_left()) or any(pid_alive(p) for p in survivors)
+               or any(needs_kill(p) for p in tree)) and clock() < end:
             sleep(min(0.25, max(0.0, end - clock())))
+            survivors += retry()
         unchecked = [p for p in tree
                      if (started[p] is None or p in unread) and p not in reused | sent_kill and pid_alive(p)]
         if unchecked:
