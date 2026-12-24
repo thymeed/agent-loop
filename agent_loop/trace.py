@@ -9,7 +9,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import deadline
+from . import deadline, server
 from .config import CONFIG, OffGpuError, ollama_models_off_gpu
 from .state import merge_usage, usage
 from .workspace import SECRET_CONTENT
@@ -94,15 +94,32 @@ def _check_gpu(role: str, model_of: str | None, started: float, ran: dict) -> No
         raise
 
 
+def _record_error(role: str, started: float, exc: Exception) -> None:
+    emit("llm_error", role=role, seconds=round(time.monotonic() - started, 2),
+         error=clean(f"{type(exc).__name__}: {exc}", 400))
+    # a failed escalation call still ran: the attempt's result counts it as escalated
+    # (other failed calls, bar a lost lap, add no tokens or laps)
+    if role == "escalation":
+        _spent.update(merge_usage(_spent, {"escalate": {"calls": 1}}))
+
+
+def check_served(key: str) -> None:
+    """Raise unless the server of `key`'s openai: model lists it. No request for any other provider."""
+    spec = CONFIG["models"].get(key, "")
+    if spec.partition(":")[0] == "openai":
+        server.SERVER.check_served(key, spec)
+
+
 def llm_call(role: str, model, prompt: str, model_of: str | None = None):
     """model.invoke(prompt), recorded as llm_start / llm_end (or llm_error).
 
     `model_of` names the config role whose model answers when the trace role is a different name
     (the reflection step is traced as "reflect" and answered by the worker's model).
     A transient server error is retried exactly once, after a short wait, and the retry is
-    recorded as llm_retry. Any other error, or a second failure, propagates. A worker or reviewer
-    call whose second try hit the repeat limit is still counted, as one call with no tokens: the
-    node turns it into a lost lap."""
+    recorded as llm_retry. Any other error, or a second failure, propagates. Before the retry an openai:
+    server must again list the model (the first call's check is the caller's); its refusal propagates as it
+    is. A worker or reviewer call whose second try hit the repeat limit is still counted, as one call with
+    no tokens: the node turns it into a lost lap."""
     emit("llm_start", role=role, model=CONFIG["models"].get(model_of or role, "?"), prompt=clean(prompt))
     started = time.monotonic()
     for attempt in (1, 2):
@@ -117,18 +134,18 @@ def llm_call(role: str, model, prompt: str, model_of: str | None = None):
                 emit("llm_retry", role=role, wait=wait, error=clean(f"{type(exc).__name__}: {exc}", 400))
                 time.sleep(wait)
                 if not deadline.expired():
+                    try:
+                        check_served(model_of or role)  # the server may serve another model by now
+                    except Exception as refused:  # no model error: no lost lap and no further try
+                        _record_error(role, started, refused)
+                        raise
                     continue
             lost_lap = role in ("worker", "reviewer") and is_repeat_abort(exc) and not deadline.expired()
             if lost_lap:
                 _check_gpu(role, model_of, started, usage(None))  # the model ran, so this still applies
-            emit("llm_error", role=role, seconds=round(time.monotonic() - started, 2),
-                 error=clean(f"{type(exc).__name__}: {exc}", 400))
+            _record_error(role, started, exc)
             if lost_lap:
                 _spent.update(merge_usage(_spent, {role: usage(None)}))
-            # a failed escalation call still ran: the attempt's result counts it as escalated
-            # (other failed calls, bar a lost lap above, add no tokens or laps)
-            if role == "escalation":
-                _spent.update(merge_usage(_spent, {"escalate": {"calls": 1}}))
             if deadline.expired() and not isinstance(exc, deadline.AttemptTimeout):
                 raise deadline.AttemptTimeout("the attempt ran past its deadline during a model call") from exc
             raise

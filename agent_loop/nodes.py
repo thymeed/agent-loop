@@ -26,7 +26,7 @@ ACCEPT_WORDS = {"accept", "approve", "ship"}
 MODELS = {role: make_llm(spec, CONFIG["model_options"].get(role)) for role, spec in CONFIG["models"].items()}
 
 
-_THINK_BLOCK = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_THINK_TAG = re.compile(r"<think>", re.IGNORECASE)
 _THINK_OPEN = re.compile(r"<think>.*", re.DOTALL | re.IGNORECASE)  # never closed: a token cap cut it off
 _THINK_CLOSE = re.compile(r"</think>", re.IGNORECASE)
 
@@ -37,8 +37,12 @@ def strip_think(text: str) -> str:
     Thinking models (qwen3 and friends) return their reasoning inside <think> tags unless the
     client separates it. Reasoning often contains draft code blocks, so it must never be parsed
     for answers: file blocks inside it would otherwise be written to the workspace."""
-    text = _THINK_BLOCK.sub("", text or "")
-    text = _THINK_OPEN.sub("", text)
+    text = text or ""
+    kept, pos = [], 0
+    for start, end in workspace.match_pairs(_THINK_TAG, _THINK_CLOSE, text):
+        kept.append(text[pos:start.start()])
+        pos = end.end()
+    text = _THINK_OPEN.sub("", "".join(kept) + text[pos:])
     parts = _THINK_CLOSE.split(text)  # a lone closing tag: everything before it was reasoning
     return parts[-1].strip()
 
@@ -46,6 +50,14 @@ def strip_think(text: str) -> str:
 def answer_text(resp) -> str:
     """What a model actually answered: its reply with the reasoning removed."""
     return strip_think(str(resp.content))
+
+
+def _checked_call(role: str, model_of: str | None = None):
+    """The model call of `role` (answered by `model_of`'s model), handed out only once an openai: server showed
+    that it serves that model. The check is made here, so a caller's `try` around the call never covers it."""
+    key = model_of or role
+    trace.check_served(key)
+    return lambda prompt: trace.llm_call(role, MODELS[key], prompt, model_of=model_of)
 
 
 def lead(s: State):
@@ -56,7 +68,7 @@ def lead(s: State):
         "Write a short numbered plan (max 6 steps) to solve the task. "
         "No code, no preamble."
     )
-    resp = trace.llm_call("lead", MODELS["lead"], msg)
+    resp = _checked_call("lead")(msg)
     return {"plan": answer_text(resp), "tokens": {"lead": usage(resp)}}
 
 
@@ -185,7 +197,7 @@ def reflection(s: State) -> tuple[str, dict]:
         "The last attempt failed. In at most 6 short lines, say which cases or rules it got wrong, why, and "
         "exactly what to change next time. Do not write code."
     )
-    resp = trace.llm_call("reflect", MODELS["worker"], msg, model_of="worker")
+    resp = _checked_call("reflect", model_of="worker")(msg)
     return answer_text(resp).strip()[:REFLECT_MAX_CHARS], {"reflect": usage(resp)}
 
 
@@ -203,8 +215,9 @@ def _with_reflection(prompt: str, note: str) -> str:
 
 def worker(s: State):
     note, spent = reflection(s)
+    call = _checked_call("worker")
     try:
-        resp = trace.llm_call("worker", MODELS["worker"], _with_reflection(_worker_prompt(s), note))
+        resp = call(_with_reflection(_worker_prompt(s), note))
     except Exception as exc:
         if not trace.is_repeat_abort(exc):
             raise
@@ -297,8 +310,9 @@ def reviewer(s: State):
             "Check the solution against the task. Your reply MUST start with the "
             f"single word {APPROVED_TAG} or REJECTED, then a short reason."
         )
+    call = _checked_call("reviewer")
     try:
-        resp = trace.llm_call("reviewer", MODELS["reviewer"], msg)
+        resp = call(msg)
     except Exception as exc:
         if not trace.is_repeat_abort(exc):
             raise
