@@ -54,10 +54,11 @@ def answer_text(resp) -> str:
 
 def _checked_call(role: str, model_of: str | None = None):
     """The model call of `role` (answered by `model_of`'s model), handed out only once an openai: server showed
-    that it serves that model. The check is made here, so a caller's `try` around the call never covers it."""
+    that it serves that model, or has nothing loaded (llm_call then checks the answer). The check is made here,
+    so a caller's `try` around the call never covers it."""
     key = model_of or role
-    trace.check_served(key)
-    return lambda prompt: trace.llm_call(role, MODELS[key], prompt, model_of=model_of)
+    confirmed = trace.check_served(key)
+    return lambda prompt: trace.llm_call(role, MODELS[key], prompt, model_of=model_of, confirmed=confirmed)
 
 
 def lead(s: State):
@@ -236,9 +237,9 @@ def escalate(s: State):
         resp = trace.llm_call("escalation", MODELS["escalation"], prompt)
     else:
         try:
-            SERVER.ensure_up(spec, CONFIG["escalation_server"])  # first, so a failed start leaves Ollama alone
+            confirmed = SERVER.ensure_up(spec, CONFIG["escalation_server"])  # first: a failed start leaves Ollama alone
             unload_ollama_models()  # a server on this GPU needs the VRAM the idle Ollama models hold
-            resp = trace.llm_call("escalation", MODELS["escalation"], prompt)
+            resp = trace.llm_call("escalation", MODELS["escalation"], prompt, confirmed=confirmed)
         finally:
             SERVER.shutdown()  # gives the GPU back to Ollama's next role; a server we did not start stays up
     return {"work": answer_text(resp), "work_error": "", "escalated": True,

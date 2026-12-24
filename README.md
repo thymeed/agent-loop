@@ -139,13 +139,19 @@ experiment patch sets `escalation:`, as `caps` and `reflect` do.
 
 **The model is checked.** Before every call to an `openai:` model, whatever the role, the loop looks for the configured
 model name among the ids in the server's `<address>/models` reply, also for a server that was already up, and again
-before a retry. Only an exact match counts. If the name is not there, or the list cannot be read, the run ends with a
-`WrongModelError` (an `InfrastructureError`) and that call is not made. A server that does not answer `<address>/models`
-with HTTP 200 ends the run with an `InfrastructureError`, since its model cannot be checked (a `timeout` in an eval when
-less than 3 s of the attempt were left). The one exception is the first call of an escalation with `escalation_server`
-set: the loop starts the server then, but not before a retry. A server the loop started is stopped; one you started is
-left running. On a `WrongModelError`, `evals.py` saves the report so far, without the attempt that was running, and
-stops the whole eval, since every later attempt would meet the same server.
+before a retry. Only an exact match counts. If the list names other models only, or cannot be read, the run ends with a
+`WrongModelError` (an `InfrastructureError`) and that call is not made. An entry that declares output modalities without
+`text`, such as an image model, does not count as a model here. A list with no model in it means nothing is loaded
+(PolyStrata's after its engine crashed): the call goes out, and the list is asked again after the answer. The answer is
+used only if the list then names the model; otherwise it is thrown away. If the list then names other models only, or
+cannot be read, the run ends with the same `WrongModelError`. If it still has no model in it (the engine stopped again
+right after the answer), that is an `InfrastructureError`, not a wrong model: an eval records that attempt as `error`
+and goes on. A server that does not answer `<address>/models` with HTTP 200 ends the run with an `InfrastructureError`,
+since its model cannot be checked (in an eval that attempt is an `error`, or a `timeout` when less than 3 s of it were
+left). The one exception is the first call of an escalation with `escalation_server` set: the loop starts the server
+then, but not before a retry. A server the loop started is stopped; one you started is left running. On a
+`WrongModelError`, `evals.py` saves the report so far, without the attempt that was running, and stops the whole eval,
+since every later attempt would meet the same server.
 
 Start PolyStrata with `--strict-model` as well. Without it, PolyStrata answers a request for Qwen 4 with Qwen 3.6 and
 no error when Qwen 3.6 is loaded. With it, the server itself refuses a name that is not the loaded model or one of its
@@ -160,7 +166,8 @@ the model that just answered not in the list).
 running, and stops the whole eval.
 
 Before the first attempt, `evals.py` asks every `openai:` server in the config for `<address>/models`
-and stops, naming each one that does not answer with HTTP 200 and each one that does not list its role's model.
+and stops, naming each one that does not answer with HTTP 200 and each one whose list cannot be read or names other
+models only (a list with no model in it passes here; the check at each call covers it).
 The escalation server is not asked when `escalation_server` is set, since the loop starts it on demand and checks
 its model then; a server for any other role must already be up.
 

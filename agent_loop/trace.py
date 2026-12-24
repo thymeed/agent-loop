@@ -98,27 +98,28 @@ def _record_error(role: str, started: float, exc: Exception) -> None:
     emit("llm_error", role=role, seconds=round(time.monotonic() - started, 2),
          error=clean(f"{type(exc).__name__}: {exc}", 400))
     # a failed escalation call still ran: the attempt's result counts it as escalated
-    # (other failed calls, bar a lost lap, add no tokens or laps)
+    # (other failed calls, bar a lost lap and an answer thrown away, add no tokens or laps)
     if role == "escalation":
         _spent.update(merge_usage(_spent, {"escalate": {"calls": 1}}))
 
 
-def check_served(key: str) -> None:
-    """Raise unless the server of `key`'s openai: model lists it. No request for any other provider."""
+def check_served(key: str, answered: bool = False) -> bool:
+    """`EscalationServer.check_served` for `key`'s openai: model. True with no request for any other provider."""
     spec = CONFIG["models"].get(key, "")
-    if spec.partition(":")[0] == "openai":
-        server.SERVER.check_served(key, spec)
+    return spec.partition(":")[0] != "openai" or server.SERVER.check_served(key, spec, answered)
 
 
-def llm_call(role: str, model, prompt: str, model_of: str | None = None):
+def llm_call(role: str, model, prompt: str, model_of: str | None = None, confirmed: bool = False):
     """model.invoke(prompt), recorded as llm_start / llm_end (or llm_error).
 
     `model_of` names the config role whose model answers when the trace role is a different name
     (the reflection step is traced as "reflect" and answered by the worker's model).
     A transient server error is retried exactly once, after a short wait, and the retry is
     recorded as llm_retry. Any other error, or a second failure, propagates. Before the retry an openai:
-    server must again list the model (the first call's check is the caller's); its refusal propagates as it
-    is. A worker or reviewer call whose second try hit the repeat limit is still counted, as one call with
+    server is checked again (the first call's check is the caller's, and `confirmed` is its result); its refusal
+    propagates as it is. Unless the last check before the call saw the model listed, the server must list it after
+    the answer, or the answer is thrown away, the check's error propagates and the call is counted with its tokens.
+    A worker or reviewer call whose second try hit the repeat limit is still counted, as one call with
     no tokens: the node turns it into a lost lap."""
     emit("llm_start", role=role, model=CONFIG["models"].get(model_of or role, "?"), prompt=clean(prompt))
     started = time.monotonic()
@@ -135,7 +136,7 @@ def llm_call(role: str, model, prompt: str, model_of: str | None = None):
                 time.sleep(wait)
                 if not deadline.expired():
                     try:
-                        check_served(model_of or role)  # the server may serve another model by now
+                        confirmed = check_served(model_of or role)  # the server may serve another model by now
                     except Exception as refused:  # no model error: no lost lap and no further try
                         _record_error(role, started, refused)
                         raise
@@ -148,6 +149,14 @@ def llm_call(role: str, model, prompt: str, model_of: str | None = None):
                 _spent.update(merge_usage(_spent, {role: usage(None)}))
             if deadline.expired() and not isinstance(exc, deadline.AttemptTimeout):
                 raise deadline.AttemptTimeout("the attempt ran past its deadline during a model call") from exc
+            raise
+    if not confirmed:  # nothing was loaded before the call: who answered is known only now
+        try:
+            check_served(model_of or role, answered=True)
+        except Exception as refused:  # the model ran: its call and tokens count, but the answer is not used
+            emit("llm_error", role=role, seconds=round(time.monotonic() - started, 2),
+                 error=clean(f"{type(refused).__name__}: {refused}", 400))
+            _spent.update(merge_usage(_spent, {"escalate" if role == "escalation" else role: usage(resp)}))
             raise
     _check_gpu(role, model_of, started, usage(resp))
     name = "escalate" if role == "escalation" else role  # the name the node reports its tokens under

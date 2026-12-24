@@ -255,7 +255,7 @@ def unreachable_servers(config_models: dict[str, str], escalation_server: dict |
         reply = server.answers(address)
         if not reply:
             down.append(f"{role} at {address}")
-        elif problem := server.wrong_model(reply, role, spec):
+        elif not reply.nothing_loaded and (problem := server.wrong_model(reply, role, spec)):
             wrong.append(problem)
     return down, wrong
 

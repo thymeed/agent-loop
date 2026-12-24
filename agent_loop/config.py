@@ -208,6 +208,7 @@ def make_llm(spec: str, options: dict | None = None):
         if not model:
             raise ValueError(f"{spec!r}: write the model and its address as 'openai:<model>@http://127.0.0.1:<port>/v1'")
         _require_loopback(base_url, spec)
+        base_url = base_url.rstrip("/")  # the client adds paths to it, as the model check does
         try:
             from langchain_openai import ChatOpenAI
         except ImportError as exc:

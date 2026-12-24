@@ -26,8 +26,8 @@ class InfrastructureError(RuntimeError):
 
 
 def base_url_of(spec: str) -> str:
-    """The address in 'openai:<model>@<base url>'."""
-    return spec.partition(":")[2].rpartition("@")[2]
+    """The address in 'openai:<model>@<base url>', without trailing slashes: paths are added to it."""
+    return spec.partition(":")[2].rpartition("@")[2].rstrip("/")
 
 
 class WrongModelError(InfrastructureError):
@@ -35,29 +35,46 @@ class WrongModelError(InfrastructureError):
 
 
 class Listing:
-    """A /models reply with HTTP 200: the ids it lists, none when the list cannot be read."""
+    """A /models reply with HTTP 200: the ids of the text models it lists, None when the list cannot be read."""
 
-    def __init__(self, ids: list[str]):
+    def __init__(self, ids: list[str] | None):
         self.ids = ids
 
+    @property
+    def nothing_loaded(self) -> bool:
+        """A list that was read and names no text model, as PolyStrata's after its engine crashed."""
+        return self.ids == []
 
-def _listed_ids(response: httpx.Response) -> list[str]:
-    try:  # {"object": "list", "data": [{"id": "..."}]}
-        return [e["id"] for e in response.json()["data"] if isinstance(e, dict) and isinstance(e.get("id"), str)]
+
+def _writes_text(entry: dict) -> bool:
+    """False only for an entry that declares its output modalities without text, such as an image model."""
+    architecture = entry.get("architecture")
+    outputs = architecture.get("output_modalities") if isinstance(architecture, dict) else None
+    return not isinstance(outputs, list) or "text" in outputs
+
+
+def _listed_ids(response: httpx.Response) -> list[str] | None:
+    try:  # {"object": "list", "data": [{"id": "...", "architecture": {"output_modalities": ["text"]}}]}
+        data = response.json()["data"]
     except (ValueError, KeyError, TypeError, RecursionError):
-        return []
+        return None
+    if not isinstance(data, list):
+        return None
+    entries = [e for e in data if isinstance(e, dict) and isinstance(e.get("id"), str)]
+    ids = [e["id"] for e in entries if _writes_text(e)]
+    return ids if ids or len(entries) == len(data) else None  # an entry without an id could be the model
 
 
 def wrong_model(reply: Listing, role: str, spec: str) -> str:
     """Why the server that gave `reply` cannot serve `role`'s `spec`; "" when it lists the model."""
     model = spec.partition(":")[2].rpartition("@")[0]
-    if model in reply.ids:
+    if model in (reply.ids or []):
         return ""
     if reply.ids:
         names = ", ".join(repr(i[:80]) for i in reply.ids[:5]) + (", ..." if len(reply.ids) > 5 else "")
         found = f"it lists {names}"
     else:
-        found = "it lists no model, or its list could not be read"
+        found = "its model list could not be read"
     # the advice comes before the names: an eval report keeps only the start of the message
     return (f"the server at {base_url_of(spec)} does not serve the configured model {model!r}. "
             f"Stop it if it was already running with another model, or make the server's start command and the "
@@ -737,8 +754,11 @@ class EscalationServer:
         self._hold = None
         self.start_seconds = None  # seconds from the last launch until it answered or the start failed; evals resets it for each attempt
 
-    def check_served(self, role: str, spec: str) -> None:
-        """Ask the server of `spec` once and raise unless it lists `role`'s model. Nothing is started or stopped."""
+    def check_served(self, role: str, spec: str, answered: bool = False) -> bool:
+        """Ask the server of `spec` once. True when it lists `role`'s model. False when it has nothing loaded before
+        a call, which loads the model: the caller asks again with `answered`, and then only True will do. A list still
+        empty by then is no evidence of a wrong model: a plain InfrastructureError, not WrongModelError. Anything else
+        raises. Nothing is started or stopped."""
         base_url = base_url_of(spec)
         _require_loopback(base_url, spec)
         cut = deadline.quick(3) < 3  # the attempt ends the ask early, maybe a moment before its clock gets there
@@ -747,21 +767,27 @@ class EscalationServer:
             deadline.check()
             message = f"the server did not answer {base_url}/models with HTTP 200, so its model cannot be checked"
             raise deadline.AttemptTimeout(message) if cut else InfrastructureError(message)
+        if reply.nothing_loaded:
+            if not answered:
+                return False
+            raise InfrastructureError(f"{base_url}/models lists no text model after the answer, so the model that "
+                                      "answered cannot be confirmed; the answer was thrown away")
         if problem := wrong_model(reply, role, spec):
             raise WrongModelError(problem)
+        return True
 
-    def ensure_up(self, spec: str, settings: dict | None) -> None:
-        """Make sure the server in `spec` answers before a call, with its model; start it if `settings` say how."""
+    def ensure_up(self, spec: str, settings: dict | None) -> bool:
+        """Make sure the server in `spec` answers before a call, with its model or nothing loaded; start it if
+        `settings` say how. True when it listed the model, as `check_served`."""
         base_url = base_url_of(spec)
         _require_loopback(base_url, spec)
         if not settings:  # nothing to start or wait for
-            self.check_served("escalation", spec)
-            return
+            return self.check_served("escalation", spec)
         if self.proc is not None and not deadline.holding(self._hold):  # its reserve is not held in this block
             self._release_hold()  # one set aside for this block must not come back after it
             self._hold = deadline.hold(SERVER_STOP_RESERVE)  # so its stop is paid for inside this attempt too
-        if self._ready(base_url, spec):
-            return
+        if (confirmed := self._ready(base_url, spec)) is not None:
+            return confirmed
         self._base_url = base_url
         if self.proc is not None and _exit_code(self.proc) is not None:  # it died: stop what it left behind first
             old, self.proc = self.proc, None
@@ -798,18 +824,21 @@ class EscalationServer:
             except deadline.AttemptTimeout:
                 self.shutdown()  # the deadline passed during the launch: stop the server this object started
                 raise
-            self._wait_ready(base_url, spec, timeout, cut=timeout < settings["ready_timeout"])
+            return self._wait_ready(base_url, spec, timeout, cut=timeout < settings["ready_timeout"])
         finally:
             if launched_at is not None:
                 self.start_seconds = round(self._clock() - launched_at, 1)
 
-    def _ready(self, base_url: str, spec: str) -> bool:
-        """True when the server answers and lists the model of `spec`. One that lists something else is stopped, if
-        this object started it, and raises WrongModelError: waiting longer would not change its model."""
+    def _ready(self, base_url: str, spec: str) -> bool | None:
+        """None until the server answers. True when it lists the model of `spec`, False when it has nothing loaded.
+        One that lists something else is stopped, if this object started it, and raises WrongModelError: waiting
+        longer would not change its model."""
         if deadline.expired():  # past the deadline nothing is asked
-            return False
+            return None
         reply = self._answers(base_url)
         if not reply:
+            return None
+        if reply.nothing_loaded:
             return False
         problem = wrong_model(reply, "escalation", spec)
         if problem:
@@ -817,7 +846,7 @@ class EscalationServer:
             raise WrongModelError(problem)
         return True
 
-    def _wait_ready(self, base_url: str, spec: str, timeout: float, cut: bool = False) -> None:
+    def _wait_ready(self, base_url: str, spec: str, timeout: float, cut: bool = False) -> bool:
         end = self._clock() + timeout
         while True:
             code = _exit_code(self.proc)
@@ -826,8 +855,8 @@ class EscalationServer:
                 self.shutdown()  # the launcher may have left the server running: stop what it left
                 raise InfrastructureError(f"the escalation server exited with code {code} before it answered "
                                           f"(output: {self._log_path})")
-            if self._ready(base_url, spec):
-                return
+            if (confirmed := self._ready(base_url, spec)) is not None:
+                return confirmed
             if self._clock() >= end:
                 self.shutdown()
                 message = f"the escalation server did not answer within {timeout:g} s (output: {self._log_path})"

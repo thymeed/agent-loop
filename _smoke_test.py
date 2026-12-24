@@ -1164,14 +1164,14 @@ def test_escalation_server_fails_closed_on_a_model_list_it_cannot_read():
               "data null": b'{"data": null}', "data a number": b'{"data": 1}',
               "data an object": b'{"data": {"big": 1}}',
               "bare strings": b'{"data": ["big"]}', "no id": b'{"data": [{"name": "big"}]}',
-              "id a number": b'{"data": [{"id": 1}]}', "no entries": b'{"data": []}', "nested too deep": b"[" * 100000}
+              "id a number": b'{"data": [{"id": 1}]}', "nested too deep": b"[" * 100000}
     for name, body in bodies.items():
         fake = _FakeModelServer(body=body)
         fake.start()
         try:
             server = _escalation_server(fake, launcher=None, stops=[])
             message = _refused(server, _SPEC.format(url=fake.url), None)
-            assert "lists no model, or its list could not be read" in message and "'big'" in message, (name, message)
+            assert "its model list could not be read" in message and "'big'" in message, (name, message)
         finally:
             fake.close()
 
@@ -1427,6 +1427,287 @@ def test_no_server_is_asked_before_a_retry_past_the_attempts_deadline():
         _fails_with(deadline.AttemptTimeout,
                     lambda: trace.llm_call("worker", SimpleNamespace(invoke=invoke), "p"))
     assert asked == [], asked
+
+
+class _PolyStrata:
+    """A stand-in on 127.0.0.1 that acts like PolyStrata. With `crash`, the first chat request gets 503 and the engine
+    is dead: the list is `dead` until the next chat request, which restarts it, answers, and lists `after`."""
+
+    def __init__(self, crash=True, loaded=True, after=("big",), dead=(), reply=GOOD, status_after=200):
+        import http.server
+        import json
+        import threading
+        self.seen, self.chats = [], 0  # the requests in order, and the chat requests
+        owner = self
+        self.data = [{"id": "big"}] if loaded else list(dead)
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def _send(self, status, obj):
+                body = json.dumps(obj).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                owner.seen.append("list")
+                self._send(status_after if "answer" in owner.seen else 200, {"object": "list", "data": owner.data})
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                owner.chats += 1
+                if crash and owner.chats == 1:
+                    owner.data = list(dead)
+                    owner.seen.append("crash")
+                    return self._send(503, {"error": "engine died"})
+                owner.data = [m if isinstance(m, dict) else {"id": m} for m in after]
+                owner.seen.append("answer")
+                message = {"role": "assistant", "content": reply}
+                self._send(200, {"id": "x", "object": "chat.completion", "created": 0, "model": "big",
+                                 "choices": [{"index": 0, "finish_reason": "stop", "message": message}]})
+
+            def log_message(self, *args):
+                pass
+
+        self.httpd = _ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}/v1"
+        threading.Thread(target=self.httpd.serve_forever, args=(0.05,), daemon=True).start()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+class _Chat:
+    """A model that really posts to the stand-in; HTTP errors carry their status, as the openai client's do."""
+
+    def __init__(self, url):
+        self.url = url
+
+    def invoke(self, msg):
+        import httpx
+        with httpx.Client(trust_env=False) as client:
+            response = client.post(self.url + "/chat/completions", json={"messages": [msg]}, timeout=30)
+        if response.status_code != 200:
+            raise _Unavailable(response.status_code)
+        return SimpleNamespace(content=response.json()["choices"][0]["message"]["content"], usage_metadata={})
+
+
+def _polystrata_call(role, fake, settings=None, slash=""):
+    """The node of `role` against `fake`; returns (state update or None, error or None, trace events)."""
+    from agent_loop import server as server_mod, trace
+    node, state = {"worker": (agent_nodes.worker, {"task": "t", "plan": "p"}),
+                   "escalation": (agent_nodes.escalate, {"task": "t", "plan": "p"})}[role]
+    install(escalation=GOOD)
+    agent_nodes.MODELS[role] = _Chat(fake.url)
+    events, out, error = [], None, None
+    with mock.patch.dict(agent_nodes.CONFIG["models"], {role: _SPEC.format(url=fake.url + slash)}), \
+            mock.patch.dict(agent_nodes.CONFIG, {"escalation_server": settings}), \
+            mock.patch.object(trace, "RETRY_WAIT", 0), \
+            mock.patch.object(trace, "emit", lambda event, **fields: events.append(event)), \
+            mock.patch.object(agent_nodes, "unload_ollama_models", lambda: []), \
+            mock.patch.object(agent_nodes.SERVER, "_launch", lambda *a: events.append("launched")), \
+            mock.patch.object(agent_nodes.SERVER, "_stop", lambda proc: events.append("stopped")), \
+            mock.patch.object(agent_nodes.SERVER, "_answers", server_mod.answers):
+        try:
+            out = node(state)
+        except agent_server.InfrastructureError as exc:
+            error = exc
+    return out, error, events
+
+
+_IMAGE = {"id": "painter", "architecture": {"output_modalities": ["image"]}}
+
+
+def test_a_retry_after_an_engine_crash_recovers_and_its_answer_is_checked():
+    for role in ("worker", "escalation"):
+        for settings in ((None,) if role == "worker" else (None, _SETTINGS)):
+            for dead in ((), (_IMAGE,)):
+                with _PolyStrata(dead=dead) as fake:
+                    out, error, events = _polystrata_call(role, fake, settings)
+                assert error is None and out["work"] == GOOD.strip(), (role, settings, dead, error, out)
+                assert fake.seen == ["list", "crash", "list", "answer", "list"], (role, settings, dead, fake.seen)
+                assert events == ["llm_start", "llm_retry", "llm_end"], (role, events)
+
+
+def test_an_answer_the_list_does_not_confirm_is_thrown_away():
+    wrong, infra = agent_server.WrongModelError, agent_server.InfrastructureError
+    cases = {"another model": (dict(after=("other",)), wrong), "still empty": (dict(after=()), infra),
+             "only an image model": (dict(after=(_IMAGE,)), infra), "unreadable": (dict(after=({"id": 1},)), wrong),
+             "no HTTP 200": (dict(status_after=500), infra)}
+    for name, (kwargs, expected) in cases.items():
+        for role in ("worker", "escalation"):
+            for crash in (True, False):
+                with _PolyStrata(crash=crash, loaded=crash, **kwargs) as fake:
+                    out, error, events = _polystrata_call(role, fake)
+                assert out is None and type(error) is expected, (name, role, crash, out, error)
+                assert events == ["llm_start"] + ["llm_retry"] * crash + ["llm_error"], (name, role, crash, events)
+                assert fake.seen[-2:] == ["answer", "list"], (name, role, crash, fake.seen)
+
+
+def test_a_first_call_with_nothing_loaded_goes_out_and_a_confirmed_one_asks_once():
+    for role in ("worker", "escalation"):
+        for settings in (None, _SETTINGS):
+            for loaded, dead, seen in ((False, (), ["list", "answer", "list"]),
+                                       (False, (_IMAGE,), ["list", "answer", "list"]),
+                                       (True, (), ["list", "answer"])):
+                with _PolyStrata(crash=False, loaded=loaded, dead=dead) as fake:
+                    out, error, events = _polystrata_call(role, fake, settings)
+                assert error is None and out["work"] == GOOD.strip(), (role, loaded, error)
+                assert fake.seen == seen and events == ["llm_start", "llm_end"], (role, loaded, fake.seen, events)
+
+
+def test_an_unreadable_list_is_refused_before_any_call():
+    for role in ("worker", "escalation"):
+        with _PolyStrata(crash=False, loaded=False, dead=({"name": "big"},)) as fake:
+            out, error, _ = _polystrata_call(role, fake)
+        assert out is None and type(error) is agent_server.WrongModelError, (role, out, error)
+        assert fake.seen == ["list"], (role, fake.seen)
+
+
+def test_a_model_entry_counts_as_text_unless_it_declares_other_outputs_only():
+    both = {"id": "big", "architecture": {"output_modalities": ["image", "text"]}}
+    for entry, expected in ((both, True), ({"id": "big", "architecture": {}}, True),
+                            ({"id": "big", "architecture": None}, True), (_IMAGE, False)):
+        with _PolyStrata(crash=False, loaded=False, dead=(entry,)) as fake:
+            assert agent_server.answers(fake.url).ids == (["big"] if expected else []), entry
+    for dead in (({"name": "big"},), (_IMAGE, "big")):  # an entry without an id: the list is not read
+        with _PolyStrata(crash=False, loaded=False, dead=dead) as fake:
+            assert agent_server.answers(fake.url).ids is None, dead
+    with _PolyStrata(crash=False, loaded=False, dead=({"id": "big"}, {"name": "x"})) as fake:
+        assert agent_server.answers(fake.url).ids == ["big"]
+
+
+def test_a_server_the_loop_started_with_nothing_loaded_is_ready():
+    fake = _FakeModelServer(models=[])
+    stops, procs = [], []
+
+    def launcher(argv, log_path):
+        fake.start()
+        procs.append(_FakeProc())
+        return procs[-1]
+    try:
+        server = _escalation_server(fake, launcher=launcher, stops=stops)
+        spec = _SPEC.format(url=fake.url)
+        assert server.ensure_up(spec, _SETTINGS) is False
+        assert server.ensure_up(spec, _SETTINGS) is False  # running and empty: neither stopped nor restarted
+        assert len(procs) == 1 and stops == [] and server.proc is procs[0], (procs, stops)
+    finally:
+        fake.close()
+
+
+def test_an_eval_attempt_recovers_from_an_engine_crash():
+    from agent_loop import server as server_mod
+    for role in ("worker", "escalation"):
+        tmp = pathlib.Path(tempfile.mkdtemp(dir=_SCRATCH))
+        good = _eval_tasks(tmp)[1]
+        install(code=BROKEN if role == "escalation" else GOOD, escalation=GOOD)
+        with _PolyStrata() as fake:
+            agent_nodes.MODELS[role] = _Chat(fake.url)
+            with mock.patch.dict(agent_nodes.CONFIG["models"], {role: _SPEC.format(url=fake.url)}), \
+                    mock.patch.dict(agent_nodes.CONFIG, {"escalation_server": None}), \
+                    mock.patch.object(agent_nodes, "unload_ollama_models", lambda: []), \
+                    mock.patch.object(agent_nodes.SERVER, "_answers", server_mod.answers), _no_wait():
+                report, _ = evals.run_eval([good], 1, "model", out_root=tmp / "out", progress=lambda m: None)
+        assert report["finished"] is True and report["results"][0]["result"] == "approved", (role, report)
+
+
+def test_unreachable_servers_leaves_a_server_with_nothing_loaded_to_the_call():
+    with _PolyStrata(loaded=False) as fake:
+        assert evals.unreachable_servers({"worker": _SPEC.format(url=fake.url)}, None) == ([], [])
+
+
+def test_an_address_with_trailing_slashes_is_checked_without_them():
+    for slash in ("/", "//"):
+        for settings in (None, _SETTINGS):
+            with _PolyStrata(crash=False) as fake:
+                out, error, _ = _polystrata_call("escalation", fake, settings, slash)
+                assert evals.unreachable_servers({"worker": _SPEC.format(url=fake.url + slash)}, None) == ([], [])
+                assert agent_server.base_url_of(_SPEC.format(url=fake.url + slash)) == fake.url
+            assert error is None and out["work"] == GOOD.strip(), (slash, settings, error)
+
+
+def test_check_served_refuses_an_address_off_this_machine_without_asking_it():
+    asked = []
+    server = agent_server.EscalationServer(answers=lambda url: asked.append(url))
+    _fails_with(ValueError, lambda: server.check_served("escalation", "openai:m@http://192.0.2.1:8080/v1"))
+    assert asked == [], asked
+
+
+def test_a_model_list_counts_only_with_http_200():
+    for status, body in ((201, None), (206, None), (204, b"")):
+        fake = _FakeModelServer(statuses=[status], body=body)
+        fake.start()
+        try:
+            assert agent_server.answers(fake.url) is None, status
+            assert fake.asked == ["/v1/models"], (status, fake.asked)
+        finally:
+            fake.close()
+
+
+def _after_check_call(role, replies, model, model_of=None):
+    """One unconfirmed llm_call of an openai: model whose server gives `replies` in turn; returns (the error, events,
+    the tokens counted)."""
+    from agent_loop import trace
+    events, spent, replies, error = [], trace.start_count(), iter(replies), None
+    with mock.patch.dict(agent_nodes.CONFIG["models"], {model_of or role: _RETRY_SPEC}), _no_wait(), \
+            mock.patch.object(trace, "emit", lambda event, **fields: events.append(event)), \
+            mock.patch.object(agent_nodes.SERVER, "_answers", lambda url: next(replies)):
+        try:
+            trace.llm_call(role, model, "p", model_of=model_of, confirmed=False)
+        except Exception as exc:
+            error = exc
+    return error, events, spent
+
+
+def test_a_reflection_is_checked_against_the_workers_model():
+    for steps, replies, retried in (((GOOD,), [_lists(True, "other")], []),
+                                    ((_Unavailable(503), GOOD), [_lists(True, "other")], ["llm_retry"])):
+        model = _ScriptLLM(*steps)
+        error, events, _ = _after_check_call("reflect", replies, model, model_of="worker")
+        assert type(error) is agent_server.WrongModelError, (retried, error)
+        assert events == ["llm_start"] + retried + ["llm_error"] and model.calls == 1, (events, model.calls)
+
+
+def test_an_answer_thrown_away_after_the_check_still_counts_its_call_and_tokens():
+    for role, name in (("worker", "worker"), ("escalation", "escalate")):
+        for reply, expected in ((_lists(True, "other"), agent_server.WrongModelError),
+                                (_lists(True), agent_server.InfrastructureError),
+                                (None, agent_server.InfrastructureError)):
+            error, events, spent = _after_check_call(role, [reply], _ScriptLLM(GOOD))
+            assert type(error) is expected and events == ["llm_start", "llm_error"], (role, error, events)
+            assert spent == {name: {"input": 10, "output": 5, "total": 15, "calls": 1}}, (role, spent)
+
+
+def test_an_answer_whose_check_the_attempts_limit_cuts_still_counts_its_call_and_tokens():
+    from agent_loop import deadline
+    for role, name in (("worker", "worker"), ("escalation", "escalate")):
+        now = [100.0]
+        model = _ScriptLLM(lambda: now.__setitem__(0, 200.0) or GOOD)
+        with mock.patch.object(deadline, "_clock", lambda: now[0]), deadline.until(150.0):
+            error, events, spent = _after_check_call(role, [], model)
+        assert type(error) is deadline.AttemptTimeout and events == ["llm_start", "llm_error"], (error, events)
+        assert spent == {name: {"input": 10, "output": 5, "total": 15, "calls": 1}}, (role, spent)
+
+
+def test_a_list_still_empty_after_the_answer_errors_that_attempt_only():
+    for role in ("worker", "escalation"):
+        tmp = pathlib.Path(tempfile.mkdtemp(dir=_SCRATCH))
+        good = _eval_tasks(tmp)[1]
+        install(code=BROKEN if role == "escalation" else GOOD, escalation=GOOD)
+        replies = iter([_lists(True), _lists(True)])  # before and after the first attempt's call
+        with mock.patch.dict(agent_nodes.CONFIG["models"], {role: _RETRY_SPEC}), \
+                mock.patch.dict(agent_nodes.CONFIG, {"escalation_server": None}), \
+                mock.patch.object(agent_nodes, "unload_ollama_models", lambda: []), \
+                mock.patch.object(agent_nodes.SERVER, "_answers", lambda url: next(replies, _lists(True, "big"))):
+            report, _ = evals.run_eval([good], 2, "model", out_root=tmp / "out", progress=lambda m: None)
+        first, second = report["results"]
+        assert report["finished"] is True and first["result"] == "error", (role, report)
+        assert first["error"].startswith("InfrastructureError: ") and second["result"] == "approved", (role, report)
 
 
 def test_the_advice_for_another_model_survives_an_eval_reports_cut():
@@ -10681,6 +10962,29 @@ def test_openai_client_does_not_retry_on_its_own():
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_openai_client_asks_the_same_path_whatever_slashes_end_the_address():
+    try:
+        import langchain_openai  # noqa: F401  (optional package, from requirements-openai.txt)
+    except ImportError as exc:
+        if os.environ.get("AGENT_LOOP_REQUIRE_OPENAI") == "1":
+            raise AssertionError("langchain-openai must be installed when AGENT_LOOP_REQUIRE_OPENAI=1") from exc
+        raise unittest.SkipTest("langchain-openai not installed")
+    import httpx
+    from agent_loop import config, deadline
+    asked = []
+
+    def answer(request):
+        asked.append(request.url.path)
+        return httpx.Response(200, json={
+            "id": "x", "object": "chat.completion", "created": 1, "model": "m",
+            "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "hi"}}]})
+    for slashes in ("", "/", "//"):
+        asked.clear()
+        with mock.patch.object(deadline, "DeadlineTransport", lambda: httpx.MockTransport(answer)):
+            assert config.make_llm("openai:m@http://127.0.0.1:9/v1" + slashes).invoke("p").content == "hi", slashes
+        assert asked == ["/v1/chat/completions"], (slashes, asked)
 
 
 def test_openai_client_passes_a_deadline_cut_on_unwrapped():
