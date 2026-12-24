@@ -8838,7 +8838,7 @@ def _qwen36_escalation_base(base):
 
 
 def test_the_shipped_experiment_files_change_only_what_they_say():
-    import pathlib
+    import pathlib, yaml
     from agent_loop import config
     experiments = pathlib.Path(__file__).resolve().parent / "experiments"
     base = config.load_config(config.CONFIG_PATH, env=_NO_LOCAL)
@@ -8886,7 +8886,10 @@ def test_the_shipped_experiment_files_change_only_what_they_say():
     assert qwen4["model_options"] == results["caps"]["model_options"] == caps, "the qwen4 arms have the same output caps"
     assert {r: m for r, m in qwen4["models"].items() if r != "escalation"} == \
         {r: m for r, m in base["models"].items() if r != "escalation"}, "the qwen4 patch changes only the escalation"
-    assert qwen4["models"]["escalation"] == "openai:qwen4-35b-a3b-ud-q3_k_xl@http://127.0.0.1:8080/v1"
+    # read from the file itself: it names the default escalation, so without the line it would resolve the same
+    own = yaml.safe_load((experiments / "escalate-qwen4.yaml").read_text(encoding="utf-8"))["models"]
+    assert own == {"escalation": "openai:qwen4-35b-a3b-ud-q3_k_xl@http://127.0.0.1:8080/v1"}, own
+    assert qwen4["models"]["escalation"] == own["escalation"]
     assert results["caps"]["models"]["escalation"] == "openai:qwen3.6-35b-a3b-ud-q3_k_m@http://127.0.0.1:8080/v1", \
         "the control escalation is Qwen 3.6"
     assert set(results["csvrow-qwen3-worker"]["model_options"]) == {"escalation", "worker"}
