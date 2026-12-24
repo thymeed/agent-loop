@@ -147,6 +147,10 @@ set: the loop starts the server then, but not before a retry. A server the loop 
 left running. On a `WrongModelError`, `evals.py` saves the report so far, without the attempt that was running, and
 stops the whole eval, since every later attempt would meet the same server.
 
+Start PolyStrata with `--strict-model` as well. Without it, PolyStrata answers a request for Qwen 4 with Qwen 3.6 and
+no error when Qwen 3.6 is loaded. With it, the server itself refuses a name that is not the loaded model or one of its
+aliases.
+
 **Stopping when Ollama falls back to the CPU.** Set `ollama_gpu_only: true` (off by default; a machine setting,
 so `config.local.yaml` is a good place) and, after every call to an `ollama:` model, the loop asks this machine's
 Ollama (`/api/ps`) where its loaded models are. If any is not wholly in VRAM, the run stops with an `OffGpuError`;
@@ -202,10 +206,14 @@ escalation model should differ from the worker to be worth anything.
 
 Qwen 4 35B-A3B replaced Qwen 3.6 35B-A3B as the escalation on 2026-12-24. I ran 80 attempts per model on
 `csvrow`, `ini`, `semver` and `shlexlite`: Qwen 4 passed 60 and Qwen 3.6 passed 27, and the mean time per
-attempt was 122.9 seconds against 206.7. These are four project tasks on one machine, so the result says
-nothing about code or research tasks. Decision record for this switch: `experiments/escalate-qwen4-design.md`;
-for the earlier switch to Qwen 3.6, with its numbers and caveats: `experiments/csvrow-bigger-escalation.md`.
-How to go back to Qwen 3.6: see Install.
+attempt was 122.9 seconds against 206.7. Both runs used settings that are not the defaults and can change
+the result: 6 minutes per attempt (`--attempt-limit 360`; the default is 5), 30 seconds per project test
+run (`project_test_timeout: 30`; the default is 120), and output caps (`num_predict`: 1,024 tokens for
+the lead and the reviewer, 4,096 for the worker; the default is none). I did not compare the two models
+with the default settings. These are four project tasks on one machine, so the result says nothing about
+code or research tasks. Decision record for this switch: `experiments/escalate-qwen4-design.md`; for the
+earlier switch to Qwen 3.6, with its numbers and caveats: `experiments/csvrow-bigger-escalation.md`. How
+to go back to Qwen 3.6: see Install.
 
 Neither 35B takes model options: each runs with the server's own thinking budget. The old
 `qwen3:8b` escalation ran with thinking **off** (`model_options: escalation: reasoning: false`),
