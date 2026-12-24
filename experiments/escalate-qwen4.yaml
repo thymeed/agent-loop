@@ -1,7 +1,8 @@
 # Treatment arm of experiments/escalate-qwen4-design.md: Qwen 4 35B-A3B (UD-Q3_K_XL) as the escalation, on its own
-# PolyStrata install. The control arm is experiments/caps.yaml (the default Qwen 3.6 escalation, same caps), so the two
+# PolyStrata install. The control arm is experiments/caps.yaml (the Qwen 3.6 escalation, same caps), so the two
 # arms differ only by the escalation model. max_rejections is not set here: both arms use config.yaml's value.
 # The escalation runs uncapped, as today: the openai: provider takes no model options.
+# This model has been the default since 2026-12-24, so against config.yaml this patch now only adds the output caps.
 models:
   escalation: "openai:qwen4-35b-a3b-ud-q3_k_xl@http://127.0.0.1:8080/v1"
 model_options:

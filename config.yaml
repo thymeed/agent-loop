@@ -4,13 +4,15 @@ models:
   worker: ollama:qwen2.5-coder:7b
   reviewer: ollama:qwen2.5-coder:7b
   # Optional. At the rejection cap this model gets one attempt before the owner is asked.
-  # Qwen3.6-35B-A3B served by PolyStrata at 127.0.0.1:8080 (the bigger-escalation variant, adopted
-  # 2026-12-06: experiments/csvrow-bigger-escalation.md). It needs PolyStrata running and
-  # `pip install -r requirements-openai.txt`. For the old Ollama escalation (`ollama pull qwen3:8b`,
-  # thinking off) use `AGENT_LOOP_CONFIG=experiments/control.yaml`, or set this line to
-  # `ollama:qwen3:8b` and add `model_options: {escalation: {reasoning: false}}` below.
+  # Qwen4-35B-A3B served by PolyStrata at 127.0.0.1:8080, adopted 2026-12-24: experiments/escalate-qwen4-design.md.
+  # It needs PolyStrata serving that model and `pip install -r requirements-openai.txt`. To go back to Qwen 3.6, set
+  # the line to "openai:qwen3.6-35b-a3b-ud-q3_k_m@http://127.0.0.1:8080/v1" and serve that model instead. If
+  # `escalation_server` (below) starts the server, its command must start the model named here; the loop does not
+  # check which model answers. For the old Ollama escalation (`ollama pull qwen3:8b`, thinking off) use
+  # `AGENT_LOOP_CONFIG=experiments/control.yaml`, or set this line to `ollama:qwen3:8b` and add
+  # `model_options: {escalation: {reasoning: false}}` below.
   # Delete the line to turn escalation off.
-  escalation: "openai:qwen3.6-35b-a3b-ud-q3_k_m@http://127.0.0.1:8080/v1"
+  escalation: "openai:qwen4-35b-a3b-ud-q3_k_xl@http://127.0.0.1:8080/v1"
 
 # Optional, off by default: start the escalation server when it is down (README, "Starting the server on
 # demand"). The command holds a local path, so it belongs in the gitignored config.local.yaml, not here:

@@ -1,5 +1,9 @@
-# Control arm of experiments/escalate-design.md: today's setting. Three rejected laps, then the escalation as lap 4.
+# Control arm of experiments/escalate-design.md: the setting at the time. Three rejected laps, then the escalation as
+# lap 4.
 # The same output caps as experiments/caps.yaml, so the two arms differ only by max_rejections.
+# Pinned: Qwen 3.6, the default escalation until 2026-12-24, so the reports can be reproduced.
+models:
+  escalation: "openai:qwen3.6-35b-a3b-ud-q3_k_m@http://127.0.0.1:8080/v1"
 max_rejections: 3
 model_options:
   lead: {num_predict: 1024}

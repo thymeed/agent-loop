@@ -8832,26 +8832,32 @@ def _ollama_escalation_base(base):
             "model_options": {"escalation": {"reasoning": False}}}
 
 
+def _qwen36_escalation_base(base):
+    """The default until 2026-12-24 (Qwen 3.6 as the escalation): what the patches pinned to it mean."""
+    return {**base, "models": {**base["models"], "escalation": "openai:qwen3.6-35b-a3b-ud-q3_k_m@http://127.0.0.1:8080/v1"}}
+
+
 def test_the_shipped_experiment_files_change_only_what_they_say():
     import pathlib
     from agent_loop import config
     experiments = pathlib.Path(__file__).resolve().parent / "experiments"
     base = config.load_config(config.CONFIG_PATH, env=_NO_LOCAL)
-    old = _ollama_escalation_base(base)  # every patch except bigger-escalation is measured against this
+    old = _ollama_escalation_base(base)  # the patches from before the 35B are measured against this
+    qwen36 = _qwen36_escalation_base(base)  # and the ones made while Qwen 3.6 was the default against this
     results = {p.stem: config.load_config(config.CONFIG_PATH, env={**_NO_LOCAL, "AGENT_LOOP_CONFIG": str(p)})
                for p in sorted(experiments.glob("*.yaml"))}
     assert sorted(results) == ["caps", "control", "csvrow-bigger-escalation", "csvrow-bigger-worker", "csvrow-noplan",
                                "csvrow-path", "csvrow-qwen3-worker", "escalate-control", "escalate-early", "escalate-qwen4",
                                "reflect", "think-capped", "think-default", "think-off"], sorted(results)
-    # the default: the 35B on a local openai: server, which takes no model options
-    assert base["models"]["escalation"].startswith("openai:") and "@http://127.0.0.1:" in base["models"]["escalation"], base["models"]
+    # the default: Qwen 4 35B on a local openai: server, which takes no model options
+    assert base["models"]["escalation"] == "openai:qwen4-35b-a3b-ud-q3_k_xl@http://127.0.0.1:8080/v1", base["models"]
     assert base["model_options"] == {}, base["model_options"]
     assert base["prompt_variants"] == [], "the default has no prompt variant"
     for name, cfg in results.items():
         if name not in ("csvrow-path", "csvrow-noplan", "reflect"):  # pinned exactly by the csvrow test above, and below
             assert cfg["prompt_variants"] == [], f"{name} must not switch on a prompt variant"
         if name in ("caps", "reflect", "escalate-control", "escalate-early"):
-            assert cfg["models"] == base["models"], f"{name} must not change models (it keeps the default escalation)"
+            assert cfg["models"] == qwen36["models"], f"{name} must keep the Qwen 3.6 escalation and change no other model"
         elif name not in ("csvrow-qwen3-worker", "csvrow-bigger-worker", "csvrow-bigger-escalation", "escalate-qwen4"):
             assert cfg["models"] == old["models"], f"{name} must not change models (it keeps the Ollama escalation)"
         may_differ = ("model_options", "models", "prompt_variants", "override")
@@ -8881,8 +8887,8 @@ def test_the_shipped_experiment_files_change_only_what_they_say():
     assert {r: m for r, m in qwen4["models"].items() if r != "escalation"} == \
         {r: m for r, m in base["models"].items() if r != "escalation"}, "the qwen4 patch changes only the escalation"
     assert qwen4["models"]["escalation"] == "openai:qwen4-35b-a3b-ud-q3_k_xl@http://127.0.0.1:8080/v1"
-    assert base["models"]["escalation"] == "openai:qwen3.6-35b-a3b-ud-q3_k_m@http://127.0.0.1:8080/v1", \
-        "the control escalation is today's Qwen 3.6"
+    assert results["caps"]["models"]["escalation"] == "openai:qwen3.6-35b-a3b-ud-q3_k_m@http://127.0.0.1:8080/v1", \
+        "the control escalation is Qwen 3.6"
     assert set(results["csvrow-qwen3-worker"]["model_options"]) == {"escalation", "worker"}
     big = results["csvrow-bigger-worker"]
     assert {r: m for r, m in big["models"].items() if r != "worker"} == {r: m for r, m in old["models"].items() if r != "worker"}, \
@@ -8890,8 +8896,8 @@ def test_the_shipped_experiment_files_change_only_what_they_say():
     assert big["models"]["worker"].startswith("openai:") and "@http://127.0.0.1:" in big["models"]["worker"], big["models"]["worker"]
     assert big["model_options"] == old["model_options"], "and no other model options"
     esc = results["csvrow-bigger-escalation"]
-    assert esc["models"] == base["models"] and esc["model_options"] == base["model_options"] == {}, \
-        "the bigger-escalation patch is now the default: it changes nothing"
+    assert esc["models"] == qwen36["models"] and esc["model_options"] == base["model_options"] == {}, \
+        "the bigger-escalation patch is the Qwen 3.6 escalation, with no model options"
 
 
 def test_strip_think_removes_reasoning_but_nothing_else():
