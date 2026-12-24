@@ -253,7 +253,8 @@ def check(s: State):
         passed, output = sandbox.run_project_tests(
             Path(s["workspace"]), s.get("test_command", "pytest -q"), s.get("requirements", []))
         if s.get("apply_notes"):  # first, so the output tail cannot cut it off
-            output = ("note: ignored edits to protected files (fix the code, not the tests):\n- "
+            output = ("note: ignored edits to protected or credential files (fix the code, not the tests; "
+                      "use another name for a new module):\n- "
                       + "\n- ".join(s["apply_notes"]) + "\n" + output)
         return {"tests_passed": passed, "test_output": output}
     code = extract_code(s.get("work", ""))

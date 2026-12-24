@@ -340,6 +340,8 @@ requirements: ['six==1.17.0']       # optional; installed at image build time on
   replies with whole files (` ```path/to/file.py ` blocks), which are applied only if the
   path is relative and inside the project (no `..`, drive letters, symlinks or `.git`).
   A bad path fails the lap; nothing from that reply is tested.
+  A block for a file with a credential-like name (`.env`, `secrets.*`, ...) is ignored; the
+  rest of the reply still counts. This includes Python modules such as `secrets.py`.
   A reply with no path block at all can still be applied: each block labelled `python` or `py`
   must have every top-level function, class, import and constant (type aliases included) of
   exactly one existing `.py` file in your project (never a test or protected file), and no two
@@ -630,8 +632,10 @@ Model-written code is the threat. These layers apply on every run:
    the run stops and says the model code was not run.
 3. **Pinned image.** `sandbox_image` is a digest, not a tag.
 4. **No silent unisolated mode.** `sandbox: local` needs `AGENT_LOOP_ALLOW_LOCAL=1`.
-5. **Your project is a copy.** Files that look like credentials (`.env*`, `*.pem`,
-   `*.key`, `id_rsa*`, `.npmrc`, ...) are not copied, and a project containing a
+5. **Your project is a copy.** Files that look like credentials (`.env`, `.env.*`,
+   `.envrc`, `*.pem`, `*.key`, `id_rsa*`, `.npmrc`, `secrets.*`, ...) are not copied, written or put in
+   `changes.patch`. The name alone decides, so a module such as `secrets.py` is left out
+   too and the loop cannot edit it. A project containing a
    key-shaped string or private key block is refused. Worker file paths are validated
    (no `..`, absolute paths, drive letters, symlinks, `.git`), and the tests are
    read-only to the worker.

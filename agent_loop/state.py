@@ -33,7 +33,7 @@ class State(TypedDict):
     protected: NotRequired[list[str]]    # globs the worker may not write (the tests)
     changed: list[str]               # project: files written so far
     apply_errors: list[str]          # project: blocks rejected on the last lap (lap fails)
-    apply_notes: list[str]           # project: protected-file edits ignored on the last lap
+    apply_notes: list[str]           # project: edits to protected or credential files ignored on the last lap
     approved: bool
     escalated: bool            # stronger model already tried at this cap
     rejections: int

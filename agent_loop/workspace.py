@@ -65,13 +65,18 @@ def replace(src, dst) -> None:
 
 # Files that look like credentials are never copied into a workspace: the workspace is
 # mounted into a container that runs model-written code.
-SECRET_NAMES = (".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "*.kdbx", "id_rsa*", "id_dsa*",
+SECRET_NAMES = (".env", ".env.*", ".envrc", "*.pem", "*.key", "*.p12", "*.pfx", "*.kdbx", "id_rsa*", "id_dsa*",
                 "id_ecdsa*", "id_ed25519*", ".npmrc", ".pypirc", ".netrc", ".git-credentials",
                 "credentials", "credentials.*", "secrets.*", "*.token")
 # Key-shaped strings inside ordinary files. A hit refuses the project instead of copying it.
 SECRET_CONTENT = re.compile(r"sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}"
                             r"|-----BEGIN [A-Z ]*PRIVATE KEY-----")
 MAX_SCAN_BYTES = 1_000_000
+
+
+def _is_secret_name(name: str) -> bool:
+    """True if a file of this name looks like a credential file; any letter case."""
+    return any(fnmatch.fnmatchcase(name.casefold(), pat) for pat in SECRET_NAMES)
 
 
 def copy_project(src: Path, dest: Path, *, max_bytes: int) -> list[str]:
@@ -94,7 +99,7 @@ def copy_project(src: Path, dest: Path, *, max_bytes: int) -> list[str]:
         if path.is_symlink():
             raise WorkspaceError(f"symlinks are not allowed in a project: {rel}")
         if path.is_file():
-            if any(fnmatch.fnmatchcase(path.name.lower(), pat) for pat in SECRET_NAMES):
+            if _is_secret_name(path.name):
                 skipped.append(rel.as_posix())
                 continue
             size = path.stat().st_size
@@ -113,6 +118,15 @@ def copy_project(src: Path, dest: Path, *, max_bytes: int) -> list[str]:
         shutil.copy2(src / rel, target)
     dest.mkdir(parents=True, exist_ok=True)  # an empty project still gets a workspace
     return sorted(skipped)
+
+
+def secret_files(root: Path) -> list[str]:
+    """Credential-named files under `root` as posix paths, sorted; names only, nothing is read."""
+    return sorted(
+        p.relative_to(root).as_posix() for p in Path(root).rglob("*")
+        if p.is_file() and _is_secret_name(p.name)
+        and not any(part in SKIP_DIRS for part in p.relative_to(root).parts)
+    )
 
 
 def _read_and_enter(mode: int) -> int:
@@ -340,7 +354,8 @@ def _place_blocks(original: Path, root: Path, reply: str, protected) -> tuple[li
         if len(matches) != 1 or matches[0] in placed:
             return [], None
         target, error = _check_path(root, matches[0])  # here too, so one bad target refuses the whole reply
-        if error or not target.is_file():
+        # a credential file is never copied; apply_blocks skips it and the rest of the reply counts
+        if error or not (target.is_file() or _is_secret_name(target.name)):
             return [], None
         placed[matches[0]] = body
     return list(placed.items()), None
@@ -386,6 +401,10 @@ def protected_changes(original: Path, root: Path, patterns) -> list[str]:
     changed = []
     for name in sorted(n for n in names if is_protected(n, patterns)):
         old, new = Path(original) / name, Path(root) / name
+        if _is_secret_name(old.name):  # never copied, so it counts only if something put one in the workspace
+            if new.exists():
+                changed.append(name)
+            continue
         if old.exists() != new.exists() or (old.exists() and old.read_bytes() != new.read_bytes()):
             changed.append(name)
     return changed
@@ -413,6 +432,10 @@ def apply_blocks(root: Path, reply: str, protected=DEFAULT_PROTECTED, original: 
         target, error = _check_path(root, raw)
         if error is None and len(content.encode("utf-8")) > MAX_FILE_BYTES:
             error = f"{raw}: file is over {MAX_FILE_BYTES} bytes"
+        # the resolved name, also without the trailing dots that Windows drops
+        if error is None and (_is_secret_name(target.name) or _is_secret_name(target.name.rstrip(". "))):
+            result.skipped.append(f"{raw}: looks like a credential file, edit ignored")
+            continue
         if error is None and is_protected(raw, protected):
             # Not fatal: the rest of the reply may be a fine fix. The tests stay untouched,
             # and `protected_changes` re-checks that before they run.
@@ -443,6 +466,9 @@ def make_patch(original: Path, workspace: Path) -> str:
     chunks = []
     for name in sorted(names):
         old, new = Path(original) / name, Path(workspace) / name
+        # resolved too: Windows also opens a file by its short name (CREDEN~1.TXT)
+        if _is_secret_name(old.resolve().name):
+            continue
         old_lines, new_lines = _lines(old), _lines(new)
         if old_lines == new_lines:
             continue
