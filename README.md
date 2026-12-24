@@ -2,7 +2,7 @@
 
 Lead → worker → check → reviewer loop with a 3-rejection cap, built on LangGraph
 and local models: `gemma3:4b` plans and `qwen2.5-coder:7b` writes and reviews (both on Ollama), and
-Qwen3.6-35B-A3B, served by PolyStrata on this machine, gets one escalation attempt at the cap
+Qwen4-35B-A3B, served by PolyStrata on this machine, gets one escalation attempt at the cap
 (set per role in `config.yaml`).
 Three kinds of task share the loop: **code** (a function checked by asserts), **project**
 (changes to a real directory, checked by its own pytest) and **research** (answers checked
@@ -35,12 +35,14 @@ python -m venv .venv
 Needs Ollama (with the models above pulled) and Docker running.
 
 **The default escalation model needs PolyStrata.** `config.yaml` sends the escalation attempt to
-`qwen3.6-35b-a3b-ud-q3_k_m` on PolyStrata at `127.0.0.1:8080` through the `openai:` provider, so
+`qwen4-35b-a3b-ud-q3_k_xl` on PolyStrata at `127.0.0.1:8080` through the `openai:` provider, so
 PolyStrata must be running with that model, and the extra package below must be installed
 (`requirements-openai.txt`; without it the loop stops at start-up and says so). Without PolyStrata
 `loop.py` runs, but an attempt that reaches the escalation fails at that call; `evals.py` stops
 before the first attempt and names the server (see "Starting the server on demand" for starting it
-automatically). To go back to
+automatically). To go back to Qwen 3.6, set `escalation:` in `config.yaml` to
+`openai:qwen3.6-35b-a3b-ud-q3_k_m@http://127.0.0.1:8080/v1` and have PolyStrata serve that model. If
+`escalation_server` is set, its command must start the model that `escalation:` names. To go back to
 `qwen3:8b` on Ollama (`ollama pull qwen3:8b`; thinking off, as before): run with
 `AGENT_LOOP_CONFIG=experiments/control.yaml`, or in `config.yaml` set `escalation: ollama:qwen3:8b`
 and add `model_options: {escalation: {reasoning: false}}`. To turn escalation off, delete the
@@ -131,6 +133,13 @@ escalation_server:
   ready_timeout: 300
 ```
 
+The command must start the model that `escalation:` names, so change the two together. This also holds when an
+experiment patch sets `escalation:`, as `caps` and `reflect` do. The loop checks only that the server answers, not
+which model it serves. With another model loaded, the server can refuse the request, and the escalation fails, or it
+can answer with that other model while the report names the configured one. PolyStrata does that when Qwen 3.6 is
+loaded and the loop asks for Qwen 4. Start it with `--strict-model`: it then refuses a name that is not the loaded
+model or one of its aliases.
+
 **Stopping when Ollama falls back to the CPU.** Set `ollama_gpu_only: true` (off by default; a machine setting,
 so `config.local.yaml` is a good place) and, after every call to an `ollama:` model, the loop asks this machine's
 Ollama (`/api/ps`) where its loaded models are. If any is not wholly in VRAM, the run stops with an `OffGpuError`;
@@ -178,14 +187,24 @@ process (it asks the owner call again if it was paused at one):
 
 ## Escalation
 
-When a task hits the rejection cap, the model under `escalation:` in `config.yaml` (the 35B on
+When a task hits the rejection cap, the model under `escalation:` in `config.yaml` (Qwen 4 35B on
 PolyStrata; see Install) gets one attempt, with the same prompt and the same `check`, before the
 owner is asked. Its tokens show on their own `escalate` row. An owner reply that is guidance
 resets the cap and earns another escalation. Delete the `escalation:` line to turn it off; the
-escalation model should differ from the worker to be worth anything. Decision record, with the
-numbers and caveats: `experiments/csvrow-bigger-escalation.md`.
+escalation model should differ from the worker to be worth anything.
 
-The 35B takes no model options: it runs with the server's own thinking budget. The old
+Qwen 4 35B-A3B replaced Qwen 3.6 35B-A3B as the escalation on 2026-12-24. I ran 80 attempts per model on
+`csvrow`, `ini`, `semver` and `shlexlite`: Qwen 4 passed 60 and Qwen 3.6 passed 27, and the mean time per
+attempt was 122.9 seconds against 206.7. Both runs used settings that are not the defaults and can change
+the result: 6 minutes per attempt (`--attempt-limit 360`; the default is 5), 30 seconds per project test
+run (`project_test_timeout: 30`; the default is 120), and output caps (`num_predict`: 1,024 tokens for
+the lead and the reviewer, 4,096 for the worker; the default is none). I did not compare the two models
+with the default settings. These are four project tasks on one machine, so the result says nothing about
+code or research tasks. Decision record for this switch: `experiments/escalate-qwen4-design.md`; for the
+earlier switch to Qwen 3.6, with its numbers and caveats: `experiments/csvrow-bigger-escalation.md`. How
+to go back to Qwen 3.6: see Install.
+
+Neither 35B takes model options: each runs with the server's own thinking budget. The old
 `qwen3:8b` escalation ran with thinking **off** (`model_options: escalation: reasoning: false`),
 which follows from the experiment below. When a thinking model does think, its reasoning is stripped from the reply
 before anything is parsed, so draft file blocks inside it can never reach the workspace; the
@@ -380,7 +399,8 @@ The last row of the table came later and was not part of that plan.
 Both 35B variants are 9 passes above the control, so both were candidates. The other five tasks with the 35B
 escalation, 3 attempts each, passed 15 of 15 (the baseline for the same five was 13 of 15), so the
 escalation variant became the default (`experiments/csvrow-bigger-escalation.md` has the decision and its
-caveats). A later run of the default config on all six tasks, 3 attempts each, passed 16 of 18 (`csvrow` 2/3,
+caveats; Qwen 4 replaced it on 2026-12-24, see "Escalation"). A later run of the default config of
+that time (the Qwen 3.6 escalation) on all six tasks, 3 attempts each, passed 16 of 18 (`csvrow` 2/3,
 `slugify` 2/3, the other four 3/3 each), with 7 escalations and 5 escalation passes.
 
 What it shows, and what it does not:
@@ -467,8 +487,8 @@ harness checks first).
   is cut, so older reports can show fewer escalations for attempts that ended in an error.
 - **Experiments are small patches.** `AGENT_LOOP_CONFIG` names a YAML file layered over
   `config.yaml` (models and `model_options` merge key by key), so it holds only the difference.
-  `experiments/` has `control` (the current `config.yaml`), `think-default` (the escalation
-  model's own thinking), `think-off` and `think-capped`. In PowerShell:
+  `experiments/` has, among others, `control` (the old default escalation, `qwen3:8b` with thinking off),
+  `think-default` (that model's own thinking), `think-off` and `think-capped`. In PowerShell:
   `$env:AGENT_LOOP_CONFIG = "experiments\think-off.yaml"`. A patch cannot turn the sandbox off or
   use an unknown option. Per-role `model_options` allow `reasoning`, `num_predict` and
   `temperature` only (`model_options: {escalation: null}` in a patch clears that role's options, needed
@@ -482,8 +502,9 @@ harness checks first).
   model call per red lap, also before the escalation call, and shows under its own `reflect` row
   in the token table, not as a lap; its tokens count against `--budget`.
   `experiments/caps.yaml` is the matching control: the same output caps (`num_predict`) on every
-  Ollama role and no variant. Whether it helps is not known: the design is in
-  `experiments/reflect-design.md`, written before any run.
+  Ollama role and no variant. Both patches also set the Qwen 3.6 escalation, the default when they were
+  used. The experiment did not show that the variant helps, so it stays off:
+  `experiments/reflect-design.md` has the design, written before any run, and the result.
 - **Fixtures are frozen on purpose.** `evals/projects/slugify` is a copy of `projects/slugify_demo`
   so editing the demo cannot change eval numbers. `evals/FIXTURES.sha256` pins everything under
   `evals/`; the test suite fails if a fixture changes until you run

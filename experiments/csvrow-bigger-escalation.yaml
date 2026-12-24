@@ -1,4 +1,4 @@
-# bigger-escalation: since 2026-12-06 this is the default in config.yaml, so this patch changes nothing now; it stays so the
+# bigger-escalation: this was the default in config.yaml from 2026-12-06 until 2026-12-24; it stays so the
 # reports labelled csvrow-bigger-escalation can be reproduced. The worker stays qwen2.5-coder:7b; the escalation
 # attempt at the cap goes to Qwen3.6-35B-A3B heretic served by PolyStrata at 127.0.0.1:8080.
 # Through the `openai:` provider (needs requirements-openai.txt).

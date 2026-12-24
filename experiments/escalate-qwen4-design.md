@@ -234,3 +234,69 @@ escalation, and both answers had the file path on their block.
 **Before the first run.** One uncounted attempt per model on the new commit, to see that the loop still runs from
 start to end. Each has its own report and label and is never added to the 80. Its result decides nothing about the
 models. If one shows that the loop needs another fix, no run starts before a new dated note.
+
+## Dated note, 2026-12-24: result and decision (appended; nothing above is edited)
+Outcome: **the rule is met, so the escalation switches to Qwen 4.** It passed 60 of its 80 attempts and Qwen 3.6 passed
+27 of 80: 33 more, and the rule needed at least 6 more. `config.yaml` now names Qwen 4.
+
+Both reports pass the config check: `max_rejections` 3, the same output caps, the same lead, worker and reviewer, each
+run's own escalation model, no prompt variants, no budget, `finished: true`, 80 attempts each, 20 per task. The settings
+written down at launch are equal: commit `d5e287f`, `ollama_gpu_only: true`, `ready_timeout: 60`,
+`project_test_timeout: 30`, 360 s per attempt, Ollama 0.40.25. Neither run had an error, so no rerun was needed. No
+attempt is missing and none was cut by its run's limit.
+
+- Qwen 3.6: `escalate-redo-qwen36-20261224-034412-8617.json`, started 2026-12-24 03:44, `--run-limit 10`.
+- Qwen 4: `escalate-redo-qwen4-20261224-082106-25a8.json`, started 2026-12-24 08:21, `--run-limit 5.633`, so that it
+  would end at 2 PM. It ended at 11:05.
+- Engine logs: Qwen 3.6's install shows 80 starts for its run, the warm-up just before it and 79 escalations, and none
+  for the other. Qwen 4's shows 79, the warm-up and 78 escalations, and none for the other.
+- Every Qwen 4 start also had the flag `--vram-reserve-mib 640`. It is not in the flag list under "Arms" or in the
+  settings I wrote down at launch; PolyStrata appears to add it itself.
+
+### Runs
+| Escalation | Passed | csvrow | ini | semver | shlexlite | Escalated | Escalation passes | Errors | Timeouts | Tokens per pass | Seconds per pass |
+|------------|--------|--------|-----|--------|-----------|-----------|-------------------|--------|----------|-----------------|------------------|
+| Qwen 3.6 | 27/80 | 15/20 | 0/20 | 9/20 | 3/20 | 79 | 26 | 0 | 14 | 73,376.8 | 612.5 |
+| Qwen 4 | 60/80 | 18/20 | 11/20 | 13/20 | 18/20 | 78 | 58 | 0 | 0 | 27,057.6 | 163.9 |
+
+Three passes came without an escalation: one `csvrow` attempt in the Qwen 3.6 run, two in the Qwen 4 run.
+
+All 14 timeouts were cut by the attempt's own limit during the escalation call, before its answer was complete: 4 in
+`csvrow`, 4 in `ini`, 1 in `semver`, 5 in `shlexlite`. One of them, `shlexlite` attempt 9, also has an Ollama reply that
+was stopped for repeating itself. If all 14 had passed, Qwen 3.6 would have 41, still 19 fewer than Qwen 4.
+
+### Paired change in pass rate, Qwen 4 minus Qwen 3.6 (reported, does not decide)
+80 pairs, 10,000 resamples, seed 0.
+
+| Task | Pairs | Qwen 3.6 | Qwen 4 | Change | 95% interval | Qwen 4 only | Qwen 3.6 only |
+|------|-------|----------|--------|--------|--------------|-------------|---------------|
+| csvrow | 20 | 75% | 90% | +15% | [-10%, +40%] | 5 | 2 |
+| ini | 20 | 0% | 55% | +55% | [+35%, +75%] | 11 | 0 |
+| semver | 20 | 45% | 65% | +20% | [-15%, +55%] | 9 | 5 |
+| shlexlite | 20 | 15% | 90% | +75% | [+55%, +90%] | 15 | 0 |
+| ALL | 80 | 34% | 75% | +41% | [+26%, +55%] | 40 | 7 |
+
+Most of the gain is in `ini` and `shlexlite`. In `csvrow` and `semver` the interval includes 0.
+
+### Secondary measures (reported, never decide)
+| Measure | Qwen 3.6 | Qwen 4 |
+|---------|----------|--------|
+| Total tokens, all 80 attempts | 1,981,173 | 1,623,453 |
+| Total seconds, all 80 attempts | 16,537.8 | 9,833.9 |
+| Mean seconds per attempt | 206.7 | 122.9 |
+| Complete escalation answers | 65 | 78 |
+| Escalation output tokens in those answers | 769,544 | 367,603 |
+| Median output tokens per answer | 12,101 | 3,773 |
+| Median output tokens per second | 99.9 | 92.1 |
+| Median engine start, seconds | 16.8 | 27.3 |
+
+The tokens of a reply that was cut are not recorded, so the token figures are too low, most of all for Qwen 3.6: its 14
+cut escalation answers are missing, and so are the worker and reviewer replies that Ollama stopped for repeating
+themselves, 7 in the Qwen 3.6 run and 4 in the Qwen 4 run. Qwen 4 was faster per attempt because its answers were
+shorter, not because it wrote faster.
+
+### What this does not show
+- Which part of the change helped. The two setups differ in model, quantization, engine build and flags together.
+- That Qwen 4 is better in general. These are four project tasks, with one run per model on one machine, one after the
+  other. Code tasks, research tasks and security work were not measured.
+- How either model does with the default `project_test_timeout: 120` or without the 6-minute limit.

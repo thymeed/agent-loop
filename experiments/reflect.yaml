@@ -1,6 +1,9 @@
 # The `reflect` variant (opt-in, off by default): after a red lap, the worker's model writes a few lines on what the
 # last attempt got wrong, and the next prompt shows them. The same output caps as experiments/caps.yaml, so the two
 # arms differ only by the variant. See experiments/reflect-design.md.
+# Pinned: Qwen 3.6, the default escalation until 2026-12-24, so the reports can be reproduced.
+models:
+  escalation: "openai:qwen3.6-35b-a3b-ud-q3_k_m@http://127.0.0.1:8080/v1"
 prompt_variants: [reflect]
 model_options:
   lead: {num_predict: 1024}
