@@ -160,6 +160,9 @@ def run(task: str | None, *, tests: list[str] | None = None,
         patch_file.parent.mkdir(parents=True, exist_ok=True)
         patch_file.write_bytes(patch.encode("utf-8"))  # bytes: keep LF so git apply accepts it
         values = {**values, "patch": f"{thread}/changes.patch"}
+        left_out = workspace.secret_files(Path(values["workspace"]))  # a thread from an older version may hold some
+        if left_out:
+            print("note: left out of the patch (look like credentials): " + ", ".join(left_out))
         print(f"changes: {len(values.get('changed', []))} file(s); review {patch_file.name} in "
               f"runs/{thread}, then from your project: git apply <path to changes.patch>")
     if runs_dir is not None and values:

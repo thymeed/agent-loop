@@ -5930,7 +5930,8 @@ def test_a_good_fix_survives_a_forbidden_test_edit_in_the_same_reply():
     with mock.patch.object(agent_nodes.sandbox, "run_project_tests", _runner_that_honours_the_tests(calls)):
         orig, values = _project_run(root, worker=SeqLLM([FIX + NL + cheat]), thread="mixed")
     assert values["approved"] and values["rejections"] == 0 and len(calls) == 1, (values, calls)
-    assert "ignored edits to protected files" in values["test_output"], values["test_output"]
+    assert ("ignored edits to protected or credential files (fix the code, not the tests; "
+            "use another name for a new module):") in values["test_output"], values["test_output"]
     ws = root / "runs" / "mixed" / "workspace"
     assert (ws / "test_calc.py").read_bytes() == BUGGY["test_calc.py"].encode()
 
@@ -6961,15 +6962,174 @@ def test_real_docker_self_check_passes_and_really_detects_a_weak_container():
     assert "no-new-privileges not set" in weak.stdout, weak.stdout
 
 
+_CRED_NAMES = ("secrets.yaml", "credentials.json", "secrets.toml", ".env", "id_rsa")
+_DUMMY = "dummy-value-not-real"
+_TOKEN_PY = "def token():" + NL + "    return 1" + NL
+_ADD_BLOCK = "`" * 3 + "python" + NL + "def add(a, b):" + NL + "    return a + b" + NL + "`" * 3
+_TOKEN_BLOCK = "`" * 3 + "python" + NL + "def token():" + NL + "    return 2" + NL + "`" * 3
+
+
+def _cred_project(folder):
+    return _project(folder, {**BUGGY, **{name: "k: " + _DUMMY + NL for name in _CRED_NAMES}})
+
+
+def test_patch_never_holds_a_credential_file():
+    import pathlib, tempfile
+    root = pathlib.Path(tempfile.mkdtemp())
+    orig = _cred_project(root / "orig")
+    ws = root / "ws"
+    workspace.copy_project(orig, ws, max_bytes=100_000)
+    assert workspace.make_patch(orig, ws) == ""
+    (ws / "calc.py").write_bytes(("def add(a, b):" + NL + "    return a + b" + NL).encode())
+    (ws / "secrets.json").write_bytes(("added " + _DUMMY + NL).encode())  # only in the workspace
+    (ws / "secrets.yaml").write_bytes(("changed " + _DUMMY + NL).encode())  # in both
+    patch = workspace.make_patch(orig, ws)
+    assert "+    return a + b" in patch and _DUMMY not in patch, patch
+    assert not [n for n in (*_CRED_NAMES, "secrets.json") if n in patch], patch
+    if shutil.which("git"):
+        (root / "p.patch").write_bytes(patch.encode("utf-8"))
+        env = {**os.environ, "GIT_CEILING_DIRECTORIES": orig.resolve().parent.as_posix()}
+        subprocess.run(["git", "-c", "core.autocrlf=false", "apply", str(root / "p.patch")],
+                       cwd=orig, env=env, check=True, capture_output=True)
+        assert "a + b" in (orig / "calc.py").read_text(encoding="utf-8")
+        assert all((orig / n).exists() for n in _CRED_NAMES), "git apply removed a credential file"
+
+
+def test_patch_never_reads_a_credential_file_through_its_short_name():
+    import pathlib, tempfile
+    root = pathlib.Path(tempfile.mkdtemp())
+    orig = _project(root / "orig", {"credentials.txt": _DUMMY + NL})
+    if not (orig / "CREDEN~1.TXT").exists():
+        raise unittest.SkipTest("no 8.3 short names here")
+    ws = _project(root / "ws", {"creden~1.txt": "x" + NL})  # a lower-case suffix, so it is compared
+    assert workspace.project_files(ws) == ["creden~1.txt"]
+    assert workspace.make_patch(orig, ws) == ""
+    result = workspace.apply_blocks(orig, FENCE + "creden~1.txt" + NL + "x" + NL + FENCE)
+    assert result.skipped and (orig / "credentials.txt").read_text(encoding="utf-8") == _DUMMY + NL, result
+
+
+def test_apply_blocks_never_writes_a_credential_file():
+    import pathlib, tempfile
+    ws = _project(pathlib.Path(tempfile.mkdtemp()) / "ws", dict(BUGGY))
+    names = ["secrets.yaml", ".env", "sub/Credentials.JSON", "./SECRETS.yml", "sub/./id_rsa", ".env.",
+             "deploy.pem", "deploy.pem.", "secrets.",
+             "\u017fecrets.yaml"]  # long s: a Mac disk opens secrets.yaml by this name
+    reply = NL.join(FENCE + name + NL + "k = 1" + NL + FENCE for name in names) + NL + FIX
+    for protected in (workspace.DEFAULT_PROTECTED, []):
+        if os.name != "nt":  # only Windows drops a trailing dot; elsewhere it is another file
+            reply = reply.replace(FENCE + "deploy.pem." + NL, FENCE + "deploy.pem" + NL)
+        result = workspace.apply_blocks(ws, reply, protected=protected)
+        assert result.written == ["calc.py"] and not result.errors, result
+        assert len(result.skipped) == len(names), result.skipped
+        assert all(e.endswith(": looks like a credential file, edit ignored") for e in result.skipped), result.skipped
+        assert sorted(p.name for p in ws.iterdir()) == ["calc.py", "test_calc.py"], list(ws.iterdir())
+
+
+def test_apply_blocks_never_places_an_unlabelled_block_in_a_credential_file():
+    import pathlib, tempfile
+    root = pathlib.Path(tempfile.mkdtemp())
+    orig = _project(root / "orig", {**BUGGY, "secrets.py": _TOKEN_PY})
+    ws = root / "ws"
+    workspace.copy_project(orig, ws, max_bytes=100_000)
+    skip = ["secrets.py: looks like a credential file, edit ignored"]
+    result = workspace.apply_blocks(ws, _TOKEN_BLOCK, original=orig)
+    assert not result.written and not result.errors and result.skipped == skip, result
+    result = workspace.apply_blocks(ws, _ADD_BLOCK + NL + _TOKEN_BLOCK, original=orig)
+    assert result.written == ["calc.py"] and not result.errors and result.skipped == skip, result
+    assert not (ws / "secrets.py").exists()
+
+
+def test_project_run_applies_the_rest_when_a_placed_block_is_a_credential_file():
+    import pathlib, tempfile
+    root = pathlib.Path(tempfile.mkdtemp())
+    _project(root / "orig", {**BUGGY, "secrets.py": _TOKEN_PY})
+    install()
+    agent_nodes.MODELS["worker"] = SeqLLM([_ADD_BLOCK + NL + _TOKEN_BLOCK])
+    agent_nodes.MODELS["reviewer"] = FakeLLM("APPROVED: looks right")
+    with mock.patch.object(agent_nodes.sandbox, "run_project_tests", _fake_project_tests([])):
+        values = cli.run("Fix add()", kind="project", project=str(root / "orig"), thread="placed",
+                         runs_dir=root / "runs", max_pauses=0, resume_with="stop")
+    assert values["approved"] and values["changed"] == ["calc.py"], values
+    assert "secrets.py: looks like a credential file" in values["test_output"], values["test_output"]
+
+
+def test_patch_never_reads_a_credential_file_through_a_symlink():
+    import pathlib, tempfile
+    root = pathlib.Path(tempfile.mkdtemp())
+    orig = _project(root / "orig", {"credentials.txt": _DUMMY + NL})
+    try:
+        os.symlink(orig / "credentials.txt", orig / "notes.txt")
+    except OSError as exc:
+        raise unittest.SkipTest(f"symlinks are refused here: {exc}")
+    ws = _project(root / "ws", {"notes.txt": "x" + NL})
+    assert workspace.make_patch(orig, ws) == ""
+
+
+def test_project_run_names_the_credential_files_it_leaves_out_of_the_patch():
+    import io, pathlib, tempfile
+    for extra in ({"secrets.yaml": "k: " + _DUMMY + NL, "sub/.env": "A=" + _DUMMY + NL,
+                   ".venv/cert.pem": "x" + NL}, {}):  # a skipped folder is not looked at
+        root = pathlib.Path(tempfile.mkdtemp())
+        _project(root / "orig", BUGGY)
+        _project(root / "runs" / "old" / "workspace", {**BUGGY, **extra})  # as a thread from before would be
+        install()
+        agent_nodes.MODELS["worker"] = SeqLLM([FIX])
+        agent_nodes.MODELS["reviewer"] = FakeLLM("APPROVED: looks right")
+        out = io.StringIO()
+        with mock.patch.object(agent_nodes.sandbox, "run_project_tests", _fake_project_tests([])):
+            with contextlib.redirect_stdout(out):
+                cli.run("Fix add()", kind="project", project=str(root / "orig"), thread="old",
+                        runs_dir=root / "runs", resume_with="stop")
+        notes = [line for line in out.getvalue().splitlines() if "left out of the patch" in line]
+        wanted = ["note: left out of the patch (look like credentials): secrets.yaml, sub/.env"] if extra else []
+        assert notes == wanted and _DUMMY not in out.getvalue(), out.getvalue()
+        assert "+    return a + b" in (root / "runs" / "old" / "changes.patch").read_text(encoding="utf-8")
+
+
+def test_project_run_keeps_credential_files_out_of_the_review_and_the_patch():
+    import pathlib, tempfile
+    root = pathlib.Path(tempfile.mkdtemp())
+    _cred_project(root / "orig")
+    reply = FIX + NL + FENCE + "secrets.yaml" + NL + "k: 1" + NL + FENCE
+    install()
+    agent_nodes.MODELS["worker"] = SeqLLM([reply])
+    reviewer = SeqLLM(["APPROVED: looks right"])
+    agent_nodes.MODELS["reviewer"] = reviewer
+    with mock.patch.object(agent_nodes.sandbox, "run_project_tests", _fake_project_tests([])):
+        values = cli.run("Fix add()", kind="project", project=str(root / "orig"), thread="creds",
+                         runs_dir=root / "runs", resume_with="stop")
+    assert values["approved"] and values["changed"] == ["calc.py"], values
+    patch = (root / "runs" / "creds" / "changes.patch").read_text(encoding="utf-8")
+    prompt = reviewer.prompts[0]
+    assert "+    return a + b" in prompt and "+    return a + b" in patch
+    for text in (patch, prompt.split("Project tests:")[0]):
+        assert _DUMMY not in text and not [n for n in _CRED_NAMES if n in text], text
+    assert _DUMMY not in prompt and _DUMMY not in (root / "runs" / "creds.json").read_text(encoding="utf-8")
+
+
+def test_protected_credential_file_counts_only_when_in_the_workspace():
+    import pathlib, tempfile
+    root = pathlib.Path(tempfile.mkdtemp())
+    orig = _project(root / "orig", {**BUGGY, "tests/credentials.json": "{}" + NL})
+    ws = root / "ws"
+    workspace.copy_project(orig, ws, max_bytes=100_000)
+    p = workspace.DEFAULT_PROTECTED
+    assert workspace.protected_changes(orig, ws, p) == []
+    (ws / "tests").mkdir()
+    for text in ("[]" + NL, "{}" + NL):  # even a copy of the original was not put there by the loop
+        (ws / "tests" / "credentials.json").write_bytes(text.encode())
+        assert workspace.protected_changes(orig, ws, p) == ["tests/credentials.json"]
+
+
 def test_credential_files_are_not_copied_and_key_shaped_content_refuses_the_project():
     import pathlib, tempfile
     root = pathlib.Path(tempfile.mkdtemp())
     fake_key = "sk-" + "A" * 24
     src = _project(root / "src", {"app.py": "x = 1" + NL, ".env": "TOKEN=abc" + NL, ".env.local": "A=1" + NL,
                                   "deploy.pem": "pem", "id_rsa": "rsa", "sub/credentials.json": "{}",
-                                  "tests/test_app.py": "def test(): pass" + NL})
+                                  "tests/test_app.py": "def test(): pass" + NL, ".envrc": "export A=1" + NL})
     skipped = workspace.copy_project(src, root / "ws", max_bytes=100_000)
-    assert skipped == [".env", ".env.local", "deploy.pem", "id_rsa", "sub/credentials.json"], skipped
+    assert skipped == [".env", ".env.local", ".envrc", "deploy.pem", "id_rsa", "sub/credentials.json"], skipped
     assert workspace.project_files(root / "ws") == ["app.py", "tests/test_app.py"]
     assert not (root / "ws" / ".env").exists() and not (root / "ws" / "id_rsa").exists()
 
