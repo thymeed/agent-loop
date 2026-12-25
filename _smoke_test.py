@@ -8,6 +8,8 @@ import contextlib
 import ctypes
 import errno
 import http.server
+import io
+import itertools
 import os
 import pathlib
 import shutil
@@ -58,13 +60,30 @@ atexit.register(lambda: _SCRATCH.exists() and _force_remove(_SCRATCH))
 _NO_LOCAL = {"AGENT_LOOP_NO_LOCAL_CONFIG": "1"}  # an explicit env bypasses os.environ, so a test that loads the shipped config with one adds this too
 os.environ.update(_NO_LOCAL)
 
+# No test may reach this machine's real Ollama: an escalation would unload the models its owner is using.
+# 0.0.0.0 is not in LOOPBACK_HOSTS, so the unload and the GPU check return without connecting, and a client that
+# connects anyway stays on this machine, at a port Ollama does not use, and is turned away at once.
+os.environ["OLLAMA_HOST"] = "http://0.0.0.0:9"
+
 from langgraph.types import Command
 
 from agent_loop import checks, cli, graph as graph_mod, nodes as agent_nodes, evals, paired, research, sandbox, workspace
 from agent_loop.tasks import Task, load_task
+from agent_loop import server as agent_server
 
 NL = chr(10)
 checks.SANDBOX = "local"  # offline suite never needs Docker
+# The shared escalation server never asks a real address: an escalation to the default openai: spec would otherwise
+# reach whatever serves this machine's port 8080. A test that needs the real ask patches it back.
+
+
+def _lists(up, *models):
+    """What the server's ask returns: the models listed when it is up, None when it is not."""
+    return agent_server.Listing(list(models)) if up else None
+
+
+_DEFAULT_MODEL = agent_nodes.CONFIG["models"]["escalation"].partition(":")[2].rpartition("@")[0]
+agent_server.SERVER._answers = lambda url: _lists(True, "big", _DEFAULT_MODEL)
 # Test-only hang guard, in seconds. It replaces the product's time limits and the suite's own
 # waits, so a slow machine does not fail a test; it only stops something that is truly stuck.
 # So in this suite checks.TEST_TIMEOUT (shipped: 15) and CONFIG["project_test_timeout"] (shipped:
@@ -642,6 +661,31 @@ def _fake_ollama(loaded, seen):
     return server
 
 
+def test_unload_and_escalation_in_the_suite_environment_never_connect_to_ollamas_port():
+    import socket
+    from agent_loop import config
+    attempts = []
+
+    def refuse(_sock, address):  # records and refuses, so even a failing run never reaches a real Ollama
+        attempts.append(address[1])
+        raise ConnectionRefusedError("refused by the test")
+
+    with mock.patch.object(socket.socket, "connect", refuse), mock.patch.object(socket.socket, "connect_ex", refuse):
+        assert config.unload_ollama_models() == []
+        install(code=BROKEN, escalation=GOOD)
+        with mock.patch.dict(agent_nodes.CONFIG["models"], {"escalation": "openai:big@http://127.0.0.1:8080/v1"}), \
+                mock.patch.dict(agent_nodes.CONFIG, {"escalation_server": None}), \
+                mock.patch.object(agent_nodes, "unload_ollama_models", wraps=config.unload_ollama_models) as unload:
+            nodes, _ = drive("suite-ollama-guard", tests=checks.TESTS)
+        assert "escalate" in nodes and unload.call_count == 1, (nodes, unload.call_count)
+        assert attempts == [], attempts
+
+        # the recorder does see the unload when it is pointed at the default address
+        with mock.patch.dict(os.environ, {"OLLAMA_HOST": "http://127.0.0.1:11434"}):
+            assert config.unload_ollama_models() == []
+        assert 11434 in attempts, attempts
+
+
 def test_unload_ollama_models_asks_ollama_to_drop_each_loaded_model():
     import httpx
     from agent_loop import config
@@ -752,7 +796,8 @@ class _FakeProc:
 
 class _FakeModelServer:
     """A server on 127.0.0.1 that lists its models: answers `statuses` in turn, then 200 for good."""
-    def __init__(self, statuses=()):
+    def __init__(self, statuses=(), models=("big", "m", "w", "r"), body=None):
+        import json
         import http.server
         import socket
         import threading
@@ -763,14 +808,17 @@ class _FakeModelServer:
         self.asked = []
         statuses = list(statuses)
         owner = self
+        if body is None:
+            body = json.dumps({"object": "list", "data": [{"id": m} for m in models]}).encode()
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
                 if owner.up:
                     owner.asked.append(self.path)
                 self.send_response((statuses.pop(0) if statuses else 200) if owner.up else 503)
-                self.send_header("Content-Length", "0")
+                self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
+                self.wfile.write(body)
 
             def log_message(self, *args):
                 pass
@@ -882,6 +930,7 @@ def test_escalation_server_records_how_long_its_start_took():
 
 
 def test_escalation_server_started_by_the_owner_is_left_alone():
+    from agent_loop.server import InfrastructureError
     fake = _FakeModelServer()
     fake.start()
     started, stops = [], []
@@ -893,10 +942,14 @@ def test_escalation_server_started_by_the_owner_is_left_alone():
         fake.close()
     assert started == [] and stops == [], (started, stops)
 
-    # no `escalation_server` setting: nothing is asked and nothing is started (a down server fails at the call)
+    # no `escalation_server` setting: nothing is started, and a down server stops the run
     quiet = _FakeModelServer()
     server = _escalation_server(quiet, launcher=lambda a, p: started.append(a) or _FakeProc(), stops=stops)
-    server.ensure_up(_SPEC.format(url=quiet.url), None)
+    try:
+        server.ensure_up(_SPEC.format(url=quiet.url), None)
+        raise AssertionError("a server whose model cannot be checked was accepted")
+    except InfrastructureError as exc:
+        assert "did not answer" in str(exc) and f"{quiet.url}/models" in str(exc), exc
     assert started == [] and quiet.asked == [], (started, quiet.asked)
 
 
@@ -958,7 +1011,7 @@ def test_escalation_server_is_started_again_when_it_died_and_stopped_when_the_pr
         return procs[-1]
     try:
         server = _escalation_server(fake, launcher=launcher, stops=[], register=registered.append,
-                                    answers=lambda url: fake.up)  # a refused connection costs ~2 s on Windows
+                                    answers=lambda url: _lists(fake.up, "big"))  # a refused connection costs ~2 s
         spec = _SPEC.format(url=fake.url)
         server.ensure_up(spec, _SETTINGS)
         assert registered == [server.shutdown], registered  # the stop at process exit is set up when it starts it
@@ -994,7 +1047,7 @@ def test_escalation_server_only_talks_to_this_machine_and_ignores_proxies():
     from agent_loop import server as server_mod
     calls = []
     guarded = _escalation_server(None, launcher=lambda a, p: calls.append("launch"), stops=[])
-    guarded._answers = lambda url: calls.append(url) or False
+    guarded._answers = lambda url: calls.append(url)
     try:
         guarded.ensure_up("openai:big@http://example.com/v1", _SETTINGS)
         raise AssertionError("an address that is not this machine was accepted")
@@ -1012,9 +1065,657 @@ def test_escalation_server_only_talks_to_this_machine_and_ignores_proxies():
         with mock.patch.dict(os.environ, env):
             os.environ.pop("NO_PROXY", None)
             os.environ.pop("no_proxy", None)
-            assert server_mod.answers(fake.url) is True
+            assert server_mod.answers(fake.url).ids == ["big", "m", "w", "r"]
     finally:
         fake.close()
+
+
+def _refused(server, spec, settings):
+    """The message of the WrongModelError that ensure_up must raise."""
+    from agent_loop.server import InfrastructureError, WrongModelError
+    try:
+        server.ensure_up(spec, settings)
+    except WrongModelError as exc:
+        assert isinstance(exc, InfrastructureError), exc  # it ends a run as other infrastructure errors do
+        return str(exc)
+    raise AssertionError(f"a server without the configured model was accepted: {spec}")
+
+
+def test_without_settings_a_server_that_does_not_answer_200_stops_the_run_before_the_call():
+    from agent_loop import deadline, server as server_mod
+    top = b"HTTP/1.1 %d X\r\nContent-Length: 0\r\n\r\n"
+    cases = {"404": _FakeNet(head=[(0, top % 404)], body=[]),
+             "500": _FakeNet(head=[(0, top % 500)], body=[]),
+             "down": _FakeNet(connects={"127.0.0.1": (0, __import__("httpcore").ConnectError)}),
+             "timed out": _FakeNet(head=[(9, b"HTTP/1.1 200 OK\r\n\r\n")])}
+    spec = "openai:big@http://127.0.0.1:1/v1"
+    for name, net in cases.items():
+        server = server_mod.EscalationServer(answers=server_mod.answers)
+        with _fake_net(net):
+            try:
+                server.ensure_up(spec, None)
+                raise AssertionError(f"{name}: accepted")
+            except server_mod.InfrastructureError as exc:
+                assert "did not answer http://127.0.0.1:1/v1/models with HTTP 200" in str(exc), (name, exc)
+    # the attempt's deadline cuts the ask short: a timeout, also when the clock has not quite reached it
+    server = server_mod.EscalationServer(answers=lambda url: None)
+    with mock.patch.object(deadline, "_clock", lambda: 100.0):
+        for end in (101, 100):
+            with deadline.until(end):
+                _fails_with(deadline.AttemptTimeout, lambda: server.ensure_up(spec, None))
+
+
+def test_escalation_server_does_not_take_a_bare_yes_for_a_model_list():
+    server = _escalation_server(None, launcher=None, stops=[])
+    server._answers = lambda url: True
+    try:
+        server.ensure_up("openai:big@http://127.0.0.1:1/v1", None)
+    except Exception:
+        return
+    raise AssertionError("an answer that lists no models was accepted")
+
+
+def test_escalation_without_settings_calls_a_server_that_lists_the_model():
+    from agent_loop import server as server_mod
+    install(code=BROKEN, escalation=GOOD)
+    fake = _FakeModelServer(models=["big"])
+    fake.start()
+    try:
+        with mock.patch.dict(agent_nodes.CONFIG["models"], {"escalation": _SPEC.format(url=fake.url)}), \
+                mock.patch.dict(agent_nodes.CONFIG, {"escalation_server": None}), \
+                mock.patch.object(agent_nodes.SERVER, "_answers", server_mod.answers), \
+                mock.patch.object(agent_nodes, "unload_ollama_models", lambda: []):
+            nodes, _ = drive("real-ask", tests=checks.TESTS)
+        assert "escalate" in nodes and fake.asked == ["/v1/models"], (nodes, fake.asked)
+    finally:
+        fake.close()
+
+
+def test_escalation_server_accepts_a_server_that_lists_the_configured_model_among_others():
+    name = "org/model:7b@q4"  # an @ in the name: only the last one starts the address
+    fake = _FakeModelServer(models=["first", name, "last"])
+    fake.start()
+    try:
+        for settings in (None, _SETTINGS):
+            server = _escalation_server(fake, launcher=None, stops=[])
+            server.ensure_up(f"openai:{name}@{fake.url}", settings)
+        assert fake.asked == ["/v1/models"] * 2, fake.asked  # one request each, the same that asks if it is up
+    finally:
+        fake.close()
+
+
+def test_escalation_server_refuses_another_model_and_leaves_a_server_it_did_not_start():
+    fake = _FakeModelServer(models=["bigger", "Big", "bi"])  # near names: only the exact one counts
+    fake.start()
+    try:
+        for settings in (None, _SETTINGS):
+            launched, stops = [], []
+            server = _escalation_server(fake, launcher=lambda a, p: launched.append(a), stops=stops)
+            message = _refused(server, _SPEC.format(url=fake.url), settings)
+            for part in ("'big'", fake.url, "'bigger', 'Big', 'bi'", "start command", "`escalation:`"):
+                assert part in message, (part, message)
+            assert launched == [] and stops == [] and fake.up, (launched, stops)
+    finally:
+        fake.close()
+
+
+def test_escalation_server_fails_closed_on_a_model_list_it_cannot_read():
+    bodies = {"empty body": b"", "not json": b"not json", "a list": b"[]", "no data": b"{}", "a string": b'"big"',
+              "data null": b'{"data": null}', "data a number": b'{"data": 1}',
+              "data an object": b'{"data": {"big": 1}}',
+              "bare strings": b'{"data": ["big"]}', "no id": b'{"data": [{"name": "big"}]}',
+              "id a number": b'{"data": [{"id": 1}]}', "nested too deep": b"[" * 100000}
+    for name, body in bodies.items():
+        fake = _FakeModelServer(body=body)
+        fake.start()
+        try:
+            server = _escalation_server(fake, launcher=None, stops=[])
+            message = _refused(server, _SPEC.format(url=fake.url), None)
+            assert "its model list could not be read" in message and "'big'" in message, (name, message)
+        finally:
+            fake.close()
+
+
+def test_escalation_server_shows_only_a_few_cut_names_of_another_models_list():
+    fake = _FakeModelServer(models=[f"m{i}-" + "x" * 5000 for i in range(50)])
+    fake.start()
+    try:
+        message = _refused(_escalation_server(fake, launcher=None, stops=[]), _SPEC.format(url=fake.url), None)
+        assert "m0-" in message and "m4-" in message and "m5-" not in message and "..." in message, message
+        assert len(message) < 800, len(message)
+        assert "start command" in message[:300], message  # an eval report cuts it there
+    finally:
+        fake.close()
+
+
+def test_escalation_server_stops_the_server_it_started_when_it_serves_another_model():
+    fake = _FakeModelServer(statuses=[503], models=["other"])
+    stops, procs = [], []
+
+    def launcher(argv, log_path):
+        fake.start()
+        procs.append(_FakeProc())
+        return procs[-1]
+    try:
+        server = _escalation_server(fake, launcher=launcher, stops=stops)
+        _refused(server, _SPEC.format(url=fake.url), _SETTINGS)
+        assert stops == procs and len(procs) == 1 and server.proc is None, (stops, procs)
+        assert fake.asked == ["/v1/models"] * 2, fake.asked  # 503, then the list: no waiting on for another one
+    finally:
+        fake.close()
+
+
+def test_answers_gives_up_on_a_model_list_that_arrives_piece_by_piece_past_its_time():
+    from agent_loop import server as server_mod
+    body = b'{"data": [{"id": "big"}]}'
+    pieces = [(1, body[i:i + 5]) for i in range(0, len(body), 5)]  # 5 s in all: no single read is ever slow
+    with _fake_net(_FakeNet(body=pieces)) as net:
+        assert server_mod.answers("http://127.0.0.1:1/v1") is None
+    assert net.now[0] == 103, net.calls
+
+
+def test_run_eval_stops_as_a_whole_when_the_escalation_server_serves_another_model():
+    import json
+    from agent_loop import server as server_mod
+    tmp = pathlib.Path(tempfile.mkdtemp(dir=_SCRATCH))
+    bad, good = _eval_tasks(tmp)
+    install(escalation=GOOD)
+    agent_nodes.MODELS["worker"] = PromptLLM(lambda m: BROKEN if "BADTASK" in m else GOOD)
+    fake = _FakeModelServer(models=["other"])
+    fake.start()
+    messages = []
+    try:
+        with mock.patch.dict(agent_nodes.CONFIG["models"], {"escalation": _SPEC.format(url=fake.url)}), \
+                mock.patch.dict(agent_nodes.CONFIG, {"escalation_server": None}), \
+                mock.patch.object(agent_nodes.SERVER, "_answers", server_mod.answers):
+            try:
+                evals.run_eval([good, bad], 2, "model", out_root=tmp / "out", progress=messages.append)
+                raise AssertionError("the eval went on with another model on the server")
+            except server_mod.WrongModelError:
+                pass
+    finally:
+        fake.close()
+    saved = json.loads(next((tmp / "out").glob("model-*.json")).read_text(encoding="utf-8"))
+    assert [r["task"] for r in saved["results"]] == ["good", "good"] and saved["finished"] is False, saved
+    assert "'big'" in saved["stopped"] and messages[-1].startswith("stopped: "), (saved, messages)
+    assert len(messages) == 3, messages  # the two finished attempts, then the stop: nothing ran after it
+
+
+def test_preflight_stops_before_a_run_when_an_openai_server_serves_another_model():
+    fake = _FakeModelServer(models=["big"])
+    fake.start()
+    try:
+        start = {"start": ["x.bat"], "ready_timeout": 5}
+        models = {"worker": _SPEC.format(url=fake.url), "escalation": f"openai:nope@{fake.url}"}
+        assert evals.unreachable_servers(models, start) == ([], [])  # the escalation is left to its start
+        for role, wanted in (("worker", {"worker": f"openai:w2@{fake.url}"}), ("escalation", models)):
+            down, wrong = evals.unreachable_servers(wanted, None)
+            assert down == [] and len(wrong) == 1 and f"`{role}:`" in wrong[0] and fake.url in wrong[0], (down, wrong)
+    finally:
+        fake.close()
+
+
+def _role_calls():
+    """The four model calls outside the escalation: how each is made, and the config role whose model answers."""
+    state = {"task": "t", "plan": "p", "work": "w", "tests_passed": False}
+    return [("lead", "lead", [], agent_nodes.lead, state),
+            ("reflect", "worker", ["reflect"], agent_nodes.reflection, state),
+            ("worker", "worker", [], agent_nodes.worker, state),
+            ("reviewer", "reviewer", [], agent_nodes.reviewer, state)]
+
+
+def _role_case(spec, reply, expected=None):
+    """Make each role's call with `spec` configured and a server that answers `reply`; yields, per call,
+    (name, config role, the error raised, model calls made, addresses asked, stops of the loop's own server)."""
+    for name, role, variants, node, state in _role_calls():
+        install()
+        model, asked, stops, raised, own = agent_nodes.MODELS[role], [], [], None, object()
+        with mock.patch.dict(agent_nodes.CONFIG["models"], {role: spec}), _variants(*variants), \
+                mock.patch.object(agent_nodes.SERVER, "_answers", lambda url: asked.append(url) or reply), \
+                mock.patch.object(agent_nodes.SERVER, "_stop", stops.append), \
+                mock.patch.object(agent_nodes.SERVER, "proc", own):
+            if expected is None:
+                node(dict(state))
+            else:
+                raised = _fails_with(expected, lambda: node(dict(state)))
+            assert agent_nodes.SERVER.proc is own, name
+        yield name, role, raised, model.calls, asked, stops
+
+
+def test_each_role_call_is_refused_when_its_openai_server_lists_another_model():
+    spec = "openai:big@http://127.0.0.1:1/v1"
+    for name, role, error, calls, asked, stops in _role_case(spec, _lists(True, "other"), agent_server.WrongModelError):
+        assert f"`{role}:`" in str(error) and "escalation" not in str(error), (name, error)
+        assert calls == 0 and stops == [] and asked == ["http://127.0.0.1:1/v1"], (name, calls, stops, asked)
+
+
+def test_each_role_call_is_refused_when_its_openai_server_does_not_answer_200():
+    spec = "openai:big@http://127.0.0.1:1/v1"
+    for name, _, error, calls, _, stops in _role_case(spec, None, agent_server.InfrastructureError):
+        assert type(error) is agent_server.InfrastructureError and "HTTP 200" in str(error), (name, error)
+        assert calls == 0 and stops == [], (name, calls, stops)
+
+
+def test_each_role_call_is_made_after_its_openai_server_listed_the_model():
+    for name, _, _, calls, asked, _ in _role_case("openai:big@http://127.0.0.1:1/v1", _lists(True, "a", "big")):
+        assert calls == 1 and asked == ["http://127.0.0.1:1/v1"], (name, calls, asked)
+
+
+def test_a_role_call_to_an_ollama_model_asks_no_server():
+    for name, _, _, calls, asked, _ in _role_case("ollama:big", None):
+        assert calls == 1 and asked == [], (name, calls, asked)
+
+
+def test_another_model_on_a_worker_or_reviewer_server_ends_the_run_and_is_not_a_lost_lap():
+    from agent_loop import trace
+    for role in ("worker", "reviewer"):
+        install()
+        model = agent_nodes.MODELS[role]
+        with mock.patch.dict(agent_nodes.CONFIG["models"], {role: "openai:big@http://127.0.0.1:1/v1"}), \
+                mock.patch.object(agent_nodes.SERVER, "_answers", lambda url: _lists(True, "other")), \
+                mock.patch.object(trace, "is_repeat_abort", lambda exc: True):  # even then it is no lost lap
+            _fails_with(agent_server.WrongModelError,
+                        lambda: cli.run("is_palindrome", tests=checks.TESTS, thread=f"served-{role}", max_pauses=0,
+                                        runs_dir=_SCRATCH / "served-runs"))
+        assert model.calls == 0, (role, model.calls)
+
+
+def test_run_eval_stops_as_a_whole_when_the_worker_server_serves_another_model():
+    import json
+    tmp = pathlib.Path(tempfile.mkdtemp(dir=_SCRATCH))
+    bad, good = _eval_tasks(tmp)
+    install()
+    messages = []
+    with mock.patch.dict(agent_nodes.CONFIG["models"], {"worker": "openai:big@http://127.0.0.1:1/v1"}), \
+            mock.patch.object(agent_nodes.SERVER, "_answers", lambda url: _lists(True, "other")):
+        _fails_with(agent_server.WrongModelError,
+                    lambda: evals.run_eval([good, bad], 2, "model", out_root=tmp / "out", progress=messages.append))
+    saved = json.loads(next((tmp / "out").glob("model-*.json")).read_text(encoding="utf-8"))
+    assert saved["results"] == [] and saved["finished"] is False and "`worker:`" in saved["stopped"], saved
+    assert len(messages) == 1 and messages[0].startswith("stopped: "), messages
+
+
+def _retry_case(spec, after):
+    """Each role's call, and the escalation's, with a model that answers 503 once and a server that lists `big` at
+    first and answers `after` from then on; yields (name, error raised, model calls made, addresses asked)."""
+    from agent_loop import trace
+    state = {"task": "t", "plan": "p", "work": "w", "tests_passed": False}
+    for name, role, variants, node, _ in _role_calls() + [("escalation", "escalation", [], agent_nodes.escalate, {})]:
+        install(escalation=GOOD)
+        calls, asked, raised = [], [], None
+
+        class Flaky:
+            def invoke(self, msg):
+                calls.append(msg)
+                if len(calls) == 1:
+                    raise _Unavailable(503)
+                return SimpleNamespace(content=GOOD, usage_metadata={})
+        agent_nodes.MODELS[role] = Flaky()
+        replies = iter([_lists(True, "big")])
+        with mock.patch.dict(agent_nodes.CONFIG["models"], {role: spec}), _variants(*variants), \
+                mock.patch.dict(agent_nodes.CONFIG, {"escalation_server": {"start": ["x"], "ready_timeout": 5}}), \
+                mock.patch.object(trace, "RETRY_WAIT", 0), \
+                mock.patch.object(agent_nodes, "unload_ollama_models", lambda: []), \
+                mock.patch.object(agent_nodes.SERVER, "_launch", lambda *a: asked.append("launched")), \
+                mock.patch.object(agent_nodes.SERVER, "_answers",
+                                  lambda url: asked.append(url) or next(replies, after)):
+            try:
+                node(dict(state))
+            except agent_server.InfrastructureError as exc:
+                raised = exc
+        yield name, raised, len(calls), asked
+
+
+class _Unavailable(Exception):
+    def __init__(self, status_code):
+        super().__init__(f"status {status_code}")
+        self.status_code = status_code
+
+
+_RETRY_SPEC = "openai:big@http://127.0.0.1:1/v1"
+
+
+def test_a_retry_is_refused_when_the_server_by_then_lists_another_model():
+    for name, error, calls, asked in _retry_case(_RETRY_SPEC, _lists(True, "other")):
+        assert type(error) is agent_server.WrongModelError, (name, error)
+        assert calls == 1 and asked == ["http://127.0.0.1:1/v1"] * 2, (name, calls, asked)
+
+
+def test_a_retry_is_refused_when_the_server_by_then_does_not_answer_200():
+    for name, error, calls, asked in _retry_case(_RETRY_SPEC, None):
+        assert type(error) is agent_server.InfrastructureError, (name, error)
+        assert calls == 1 and asked == ["http://127.0.0.1:1/v1"] * 2, (name, calls, asked)  # and nothing is launched
+
+
+def test_a_retry_is_made_when_the_server_still_lists_the_model():
+    for name, error, calls, asked in _retry_case(_RETRY_SPEC, _lists(True, "big")):
+        assert error is None and calls == 2 and asked == ["http://127.0.0.1:1/v1"] * 2, (name, error, calls, asked)
+
+
+def test_an_ollama_model_is_retried_without_asking_a_server():
+    for name, error, calls, asked in _retry_case("ollama:big", None):
+        assert error is None and calls == 2 and asked == [], (name, error, calls, asked)
+
+
+def test_a_refused_retry_is_traced_and_counted_but_is_no_lost_lap():
+    from agent_loop import trace
+    for role, counted in (("worker", {}), ("escalation", {"escalate": 1})):
+        def invoke(msg):
+            raise _Unavailable(503)
+        events, spent = [], trace.start_count()
+        with mock.patch.dict(agent_nodes.CONFIG["models"], {role: _RETRY_SPEC}), \
+                mock.patch.object(trace, "RETRY_WAIT", 0), \
+                mock.patch.object(trace, "is_repeat_abort", lambda exc: True), \
+                mock.patch.object(trace, "emit", lambda event, **fields: events.append(event)), \
+                mock.patch.object(agent_nodes.SERVER, "_answers", lambda url: _lists(True, "other")):
+            _fails_with(agent_server.WrongModelError,
+                        lambda: trace.llm_call(role, SimpleNamespace(invoke=invoke), "p"))
+        assert events == ["llm_start", "llm_retry", "llm_error"], (role, events)
+        assert {k: v["calls"] for k, v in spent.items()} == counted, (role, spent)
+
+
+def test_no_server_is_asked_before_a_retry_past_the_attempts_deadline():
+    from agent_loop import deadline, trace
+    now, asked = [100.0], []
+
+    def invoke(msg):
+        raise _Unavailable(503)
+    with mock.patch.dict(agent_nodes.CONFIG["models"], {"worker": _RETRY_SPEC}), \
+            mock.patch.object(deadline, "_clock", lambda: now[0]), \
+            mock.patch.object(trace.time, "sleep", lambda s: now.__setitem__(0, 200.0)), \
+            mock.patch.object(agent_nodes.SERVER, "_answers", lambda url: asked.append(url)), deadline.until(150.0):
+        _fails_with(deadline.AttemptTimeout,
+                    lambda: trace.llm_call("worker", SimpleNamespace(invoke=invoke), "p"))
+    assert asked == [], asked
+
+
+class _PolyStrata:
+    """A stand-in on 127.0.0.1 that acts like PolyStrata. With `crash`, the first chat request gets 503 and the engine
+    is dead: the list is `dead` until the next chat request, which restarts it, answers, and lists `after`."""
+
+    def __init__(self, crash=True, loaded=True, after=("big",), dead=(), reply=GOOD, status_after=200):
+        import http.server
+        import json
+        import threading
+        self.seen, self.chats = [], 0  # the requests in order, and the chat requests
+        owner = self
+        self.data = [{"id": "big"}] if loaded else list(dead)
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def _send(self, status, obj):
+                body = json.dumps(obj).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                owner.seen.append("list")
+                self._send(status_after if "answer" in owner.seen else 200, {"object": "list", "data": owner.data})
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                owner.chats += 1
+                if crash and owner.chats == 1:
+                    owner.data = list(dead)
+                    owner.seen.append("crash")
+                    return self._send(503, {"error": "engine died"})
+                owner.data = [m if isinstance(m, dict) else {"id": m} for m in after]
+                owner.seen.append("answer")
+                message = {"role": "assistant", "content": reply}
+                self._send(200, {"id": "x", "object": "chat.completion", "created": 0, "model": "big",
+                                 "choices": [{"index": 0, "finish_reason": "stop", "message": message}]})
+
+            def log_message(self, *args):
+                pass
+
+        self.httpd = _ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}/v1"
+        threading.Thread(target=self.httpd.serve_forever, args=(0.05,), daemon=True).start()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+class _Chat:
+    """A model that really posts to the stand-in; HTTP errors carry their status, as the openai client's do."""
+
+    def __init__(self, url):
+        self.url = url
+
+    def invoke(self, msg):
+        import httpx
+        with httpx.Client(trust_env=False) as client:
+            response = client.post(self.url + "/chat/completions", json={"messages": [msg]}, timeout=30)
+        if response.status_code != 200:
+            raise _Unavailable(response.status_code)
+        return SimpleNamespace(content=response.json()["choices"][0]["message"]["content"], usage_metadata={})
+
+
+def _polystrata_call(role, fake, settings=None, slash=""):
+    """The node of `role` against `fake`; returns (state update or None, error or None, trace events)."""
+    from agent_loop import server as server_mod, trace
+    node, state = {"worker": (agent_nodes.worker, {"task": "t", "plan": "p"}),
+                   "escalation": (agent_nodes.escalate, {"task": "t", "plan": "p"})}[role]
+    install(escalation=GOOD)
+    agent_nodes.MODELS[role] = _Chat(fake.url)
+    events, out, error = [], None, None
+    with mock.patch.dict(agent_nodes.CONFIG["models"], {role: _SPEC.format(url=fake.url + slash)}), \
+            mock.patch.dict(agent_nodes.CONFIG, {"escalation_server": settings}), \
+            mock.patch.object(trace, "RETRY_WAIT", 0), \
+            mock.patch.object(trace, "emit", lambda event, **fields: events.append(event)), \
+            mock.patch.object(agent_nodes, "unload_ollama_models", lambda: []), \
+            mock.patch.object(agent_nodes.SERVER, "_launch", lambda *a: events.append("launched")), \
+            mock.patch.object(agent_nodes.SERVER, "_stop", lambda proc: events.append("stopped")), \
+            mock.patch.object(agent_nodes.SERVER, "_answers", server_mod.answers):
+        try:
+            out = node(state)
+        except agent_server.InfrastructureError as exc:
+            error = exc
+    return out, error, events
+
+
+_IMAGE = {"id": "painter", "architecture": {"output_modalities": ["image"]}}
+
+
+def test_a_retry_after_an_engine_crash_recovers_and_its_answer_is_checked():
+    for role in ("worker", "escalation"):
+        for settings in ((None,) if role == "worker" else (None, _SETTINGS)):
+            for dead in ((), (_IMAGE,)):
+                with _PolyStrata(dead=dead) as fake:
+                    out, error, events = _polystrata_call(role, fake, settings)
+                assert error is None and out["work"] == GOOD.strip(), (role, settings, dead, error, out)
+                assert fake.seen == ["list", "crash", "list", "answer", "list"], (role, settings, dead, fake.seen)
+                assert events == ["llm_start", "llm_retry", "llm_end"], (role, events)
+
+
+def test_an_answer_the_list_does_not_confirm_is_thrown_away():
+    wrong, infra = agent_server.WrongModelError, agent_server.InfrastructureError
+    cases = {"another model": (dict(after=("other",)), wrong), "still empty": (dict(after=()), infra),
+             "only an image model": (dict(after=(_IMAGE,)), infra), "unreadable": (dict(after=({"id": 1},)), wrong),
+             "no HTTP 200": (dict(status_after=500), infra)}
+    for name, (kwargs, expected) in cases.items():
+        for role in ("worker", "escalation"):
+            for crash in (True, False):
+                with _PolyStrata(crash=crash, loaded=crash, **kwargs) as fake:
+                    out, error, events = _polystrata_call(role, fake)
+                assert out is None and type(error) is expected, (name, role, crash, out, error)
+                assert events == ["llm_start"] + ["llm_retry"] * crash + ["llm_error"], (name, role, crash, events)
+                assert fake.seen[-2:] == ["answer", "list"], (name, role, crash, fake.seen)
+
+
+def test_a_first_call_with_nothing_loaded_goes_out_and_a_confirmed_one_asks_once():
+    for role in ("worker", "escalation"):
+        for settings in (None, _SETTINGS):
+            for loaded, dead, seen in ((False, (), ["list", "answer", "list"]),
+                                       (False, (_IMAGE,), ["list", "answer", "list"]),
+                                       (True, (), ["list", "answer"])):
+                with _PolyStrata(crash=False, loaded=loaded, dead=dead) as fake:
+                    out, error, events = _polystrata_call(role, fake, settings)
+                assert error is None and out["work"] == GOOD.strip(), (role, loaded, error)
+                assert fake.seen == seen and events == ["llm_start", "llm_end"], (role, loaded, fake.seen, events)
+
+
+def test_an_unreadable_list_is_refused_before_any_call():
+    for role in ("worker", "escalation"):
+        with _PolyStrata(crash=False, loaded=False, dead=({"name": "big"},)) as fake:
+            out, error, _ = _polystrata_call(role, fake)
+        assert out is None and type(error) is agent_server.WrongModelError, (role, out, error)
+        assert fake.seen == ["list"], (role, fake.seen)
+
+
+def test_a_model_entry_counts_as_text_unless_it_declares_other_outputs_only():
+    both = {"id": "big", "architecture": {"output_modalities": ["image", "text"]}}
+    for entry, expected in ((both, True), ({"id": "big", "architecture": {}}, True),
+                            ({"id": "big", "architecture": None}, True), (_IMAGE, False)):
+        with _PolyStrata(crash=False, loaded=False, dead=(entry,)) as fake:
+            assert agent_server.answers(fake.url).ids == (["big"] if expected else []), entry
+    for dead in (({"name": "big"},), (_IMAGE, "big")):  # an entry without an id: the list is not read
+        with _PolyStrata(crash=False, loaded=False, dead=dead) as fake:
+            assert agent_server.answers(fake.url).ids is None, dead
+    with _PolyStrata(crash=False, loaded=False, dead=({"id": "big"}, {"name": "x"})) as fake:
+        assert agent_server.answers(fake.url).ids == ["big"]
+
+
+def test_a_server_the_loop_started_with_nothing_loaded_is_ready():
+    fake = _FakeModelServer(models=[])
+    stops, procs = [], []
+
+    def launcher(argv, log_path):
+        fake.start()
+        procs.append(_FakeProc())
+        return procs[-1]
+    try:
+        server = _escalation_server(fake, launcher=launcher, stops=stops)
+        spec = _SPEC.format(url=fake.url)
+        assert server.ensure_up(spec, _SETTINGS) is False
+        assert server.ensure_up(spec, _SETTINGS) is False  # running and empty: neither stopped nor restarted
+        assert len(procs) == 1 and stops == [] and server.proc is procs[0], (procs, stops)
+    finally:
+        fake.close()
+
+
+def test_an_eval_attempt_recovers_from_an_engine_crash():
+    from agent_loop import server as server_mod
+    for role in ("worker", "escalation"):
+        tmp = pathlib.Path(tempfile.mkdtemp(dir=_SCRATCH))
+        good = _eval_tasks(tmp)[1]
+        install(code=BROKEN if role == "escalation" else GOOD, escalation=GOOD)
+        with _PolyStrata() as fake:
+            agent_nodes.MODELS[role] = _Chat(fake.url)
+            with mock.patch.dict(agent_nodes.CONFIG["models"], {role: _SPEC.format(url=fake.url)}), \
+                    mock.patch.dict(agent_nodes.CONFIG, {"escalation_server": None}), \
+                    mock.patch.object(agent_nodes, "unload_ollama_models", lambda: []), \
+                    mock.patch.object(agent_nodes.SERVER, "_answers", server_mod.answers), _no_wait():
+                report, _ = evals.run_eval([good], 1, "model", out_root=tmp / "out", progress=lambda m: None)
+        assert report["finished"] is True and report["results"][0]["result"] == "approved", (role, report)
+
+
+def test_unreachable_servers_leaves_a_server_with_nothing_loaded_to_the_call():
+    with _PolyStrata(loaded=False) as fake:
+        assert evals.unreachable_servers({"worker": _SPEC.format(url=fake.url)}, None) == ([], [])
+
+
+def test_an_address_with_trailing_slashes_is_checked_without_them():
+    for slash in ("/", "//"):
+        for settings in (None, _SETTINGS):
+            with _PolyStrata(crash=False) as fake:
+                out, error, _ = _polystrata_call("escalation", fake, settings, slash)
+                assert evals.unreachable_servers({"worker": _SPEC.format(url=fake.url + slash)}, None) == ([], [])
+                assert agent_server.base_url_of(_SPEC.format(url=fake.url + slash)) == fake.url
+            assert error is None and out["work"] == GOOD.strip(), (slash, settings, error)
+
+
+def test_check_served_refuses_an_address_off_this_machine_without_asking_it():
+    asked = []
+    server = agent_server.EscalationServer(answers=lambda url: asked.append(url))
+    _fails_with(ValueError, lambda: server.check_served("escalation", "openai:m@http://192.0.2.1:8080/v1"))
+    assert asked == [], asked
+
+
+def test_a_model_list_counts_only_with_http_200():
+    for status, body in ((201, None), (206, None), (204, b"")):
+        fake = _FakeModelServer(statuses=[status], body=body)
+        fake.start()
+        try:
+            assert agent_server.answers(fake.url) is None, status
+            assert fake.asked == ["/v1/models"], (status, fake.asked)
+        finally:
+            fake.close()
+
+
+def _after_check_call(role, replies, model, model_of=None):
+    """One unconfirmed llm_call of an openai: model whose server gives `replies` in turn; returns (the error, events,
+    the tokens counted)."""
+    from agent_loop import trace
+    events, spent, replies, error = [], trace.start_count(), iter(replies), None
+    with mock.patch.dict(agent_nodes.CONFIG["models"], {model_of or role: _RETRY_SPEC}), _no_wait(), \
+            mock.patch.object(trace, "emit", lambda event, **fields: events.append(event)), \
+            mock.patch.object(agent_nodes.SERVER, "_answers", lambda url: next(replies)):
+        try:
+            trace.llm_call(role, model, "p", model_of=model_of, confirmed=False)
+        except Exception as exc:
+            error = exc
+    return error, events, spent
+
+
+def test_a_reflection_is_checked_against_the_workers_model():
+    for steps, replies, retried in (((GOOD,), [_lists(True, "other")], []),
+                                    ((_Unavailable(503), GOOD), [_lists(True, "other")], ["llm_retry"])):
+        model = _ScriptLLM(*steps)
+        error, events, _ = _after_check_call("reflect", replies, model, model_of="worker")
+        assert type(error) is agent_server.WrongModelError, (retried, error)
+        assert events == ["llm_start"] + retried + ["llm_error"] and model.calls == 1, (events, model.calls)
+
+
+def test_an_answer_thrown_away_after_the_check_still_counts_its_call_and_tokens():
+    for role, name in (("worker", "worker"), ("escalation", "escalate")):
+        for reply, expected in ((_lists(True, "other"), agent_server.WrongModelError),
+                                (_lists(True), agent_server.InfrastructureError),
+                                (None, agent_server.InfrastructureError)):
+            error, events, spent = _after_check_call(role, [reply], _ScriptLLM(GOOD))
+            assert type(error) is expected and events == ["llm_start", "llm_error"], (role, error, events)
+            assert spent == {name: {"input": 10, "output": 5, "total": 15, "calls": 1}}, (role, spent)
+
+
+def test_an_answer_whose_check_the_attempts_limit_cuts_still_counts_its_call_and_tokens():
+    from agent_loop import deadline
+    for role, name in (("worker", "worker"), ("escalation", "escalate")):
+        now = [100.0]
+        model = _ScriptLLM(lambda: now.__setitem__(0, 200.0) or GOOD)
+        with mock.patch.object(deadline, "_clock", lambda: now[0]), deadline.until(150.0):
+            error, events, spent = _after_check_call(role, [], model)
+        assert type(error) is deadline.AttemptTimeout and events == ["llm_start", "llm_error"], (error, events)
+        assert spent == {name: {"input": 10, "output": 5, "total": 15, "calls": 1}}, (role, spent)
+
+
+def test_a_list_still_empty_after_the_answer_errors_that_attempt_only():
+    for role in ("worker", "escalation"):
+        tmp = pathlib.Path(tempfile.mkdtemp(dir=_SCRATCH))
+        good = _eval_tasks(tmp)[1]
+        install(code=BROKEN if role == "escalation" else GOOD, escalation=GOOD)
+        replies = iter([_lists(True), _lists(True)])  # before and after the first attempt's call
+        with mock.patch.dict(agent_nodes.CONFIG["models"], {role: _RETRY_SPEC}), \
+                mock.patch.dict(agent_nodes.CONFIG, {"escalation_server": None}), \
+                mock.patch.object(agent_nodes, "unload_ollama_models", lambda: []), \
+                mock.patch.object(agent_nodes.SERVER, "_answers", lambda url: next(replies, _lists(True, "big"))):
+            report, _ = evals.run_eval([good], 2, "model", out_root=tmp / "out", progress=lambda m: None)
+        first, second = report["results"]
+        assert report["finished"] is True and first["result"] == "error", (role, report)
+        assert first["error"].startswith("InfrastructureError: ") and second["result"] == "approved", (role, report)
+
+
+def test_the_advice_for_another_model_survives_an_eval_reports_cut():
+    spec = max((v for v in agent_nodes.CONFIG["models"].values() if v.startswith("openai:")), key=len)
+    message = agent_server.wrong_model(_lists(True, *["x" * 80] * 5), "escalation", spec)
+    cut = f"WrongModelError: {message}"[:300]
+    for part in ("Stop it if it was already running with another model", "start command", "`escalation:` line match"):
+        assert part in cut, (part, cut)
 
 
 def test_config_local_yaml_is_layered_between_config_yaml_and_the_experiment_patch():
@@ -2032,14 +2733,16 @@ def test_escalation_server_waits_until_nothing_listens_after_it_stopped_it():
     now, polls, warned = [0.0], [], []
     ports = iter([True, True, False])
     server = server_mod.EscalationServer(launch=None, stop=lambda proc: polls.append("stop"),
-                                         answers=lambda url: polls.append("ask") or True, port_open=lambda url: polls.append("port") or next(ports),
+                                         answers=lambda url: polls.append("ask") or _lists(True, "m", "big"),
+                                         port_open=lambda url: polls.append("port") or next(ports),
                                          sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0])
     server.proc, server._base_url = _FakeProc(), "http://127.0.0.1:1/v1"
     server.shutdown()
     assert polls == ["stop", "port", "port", "port"], polls  # asked until the port closed, then no more
     # a server that never goes quiet: the wait ends at EXIT_WAIT and says so
     now[0], polls[:] = 0.0, []
-    server = server_mod.EscalationServer(launch=None, stop=lambda proc: None, answers=lambda url: True, port_open=lambda url: True,
+    server = server_mod.EscalationServer(launch=None, stop=lambda proc: None, port_open=lambda url: True,
+                                         answers=lambda url: _lists(True, "m", "big"),
                                          sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0])
     server.proc, server._base_url = _FakeProc(), "http://127.0.0.1:1/v1"
     with mock.patch.object(server_mod, "_warn", warned.append):
@@ -2053,7 +2756,7 @@ def test_escalation_server_relaunches_once_the_old_server_closed_its_port_though
     ports = iter([True, True, False, False, False])
     server = server_mod.EscalationServer(launch=lambda argv, path: launched.append(argv) or _FakeProc(),
                                          stop=lambda proc: stops.append(proc),
-                                         answers=lambda url: bool(launched), port_open=lambda url: next(ports),
+                                         answers=lambda url: _lists(launched, "m"), port_open=lambda url: next(ports),
                                          sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0],
                                          log_path=_SCRATCH / "escalation-server.log", register=lambda f: None)
     old = _FakeProc(0)  # a launcher that exited
@@ -2747,7 +3450,8 @@ def test_the_posix_start_time_is_read_from_proc_or_ps_and_is_none_when_unreadabl
 
 
 def _stop_over_a_fake_ps(children, ps_cost, exits_at, table_lost=False, look_fails=False, exit_lag=0.0,
-                         die_lag=0.0, killed_at=None, looks_fail_until=0.0, termed_at=None, hang_until=0.0):
+                         die_lag=0.0, killed_at=None, looks_fail_until=0.0, termed_at=None, hang_until=0.0,
+                         cut_off=False, cut_look=False):
     """Run `stop_tree` with the real listing, group check and start-time reader over a fake `ps` that takes `ps_cost`
     seconds and times out, costing only its timeout, when given less. The launcher exits on SIGTERM at second
     `exits_at`; with None only on the group's SIGKILL. It has `children` children, each in its own session, that
@@ -2756,7 +3460,8 @@ def _stop_over_a_fake_ps(children, ps_cost, exits_at, table_lost=False, look_fai
     first one from that second on does. `looks_fail_until`: every read of the start times after the listing fails when
     it starts before that second. `hang_until`: such a read that starts before that second hangs, so it costs its whole
     timeout and raises. `exit_lag`: seconds the launcher's exit shows after that SIGKILL. `killed_at` and `termed_at`
-    collect the seconds of the children's SIGKILLs and SIGTERMs.
+    collect the seconds of the children's SIGKILLs and SIGTERMs. `cut_off`: no table holds this process. `cut_look`:
+    the first read of the start times after the listing ends inside the last child's start time.
     Returns (`ps` runs, signals to them, children alive, warnings, seconds)."""
     from agent_loop import server as server_mod
     now, runs, kills, warnings = [0.0], [], [], []
@@ -2803,6 +3508,8 @@ def _stop_over_a_fake_ps(children, ps_cost, exits_at, table_lost=False, look_fai
                  for p in sorted(running())]
         columns = [value.rstrip("=") for flag, value in zip(argv, argv[1:]) if flag == "-o"]
         out = "".join(" ".join(row[name] for name in columns) + "\n" for row in rows)
+        if cut_look and "lstart=" in argv and sum("lstart=" in run for run in runs) == 2:
+            out = out[:-8]
         return subprocess.CompletedProcess(argv, 0 if rows else 1, stdout=out, stderr="")
 
     def kill(pid, sig):
@@ -2815,8 +3522,10 @@ def _stop_over_a_fake_ps(children, ps_cost, exits_at, table_lost=False, look_fai
             termed_at.append(now[0])
     patch_path, _ = _fake_ps("")
     with patch_path, mock.patch.object(server_mod.subprocess, "run", run), \
-            mock.patch.object(server_mod, "os", SimpleNamespace(name="posix", killpg=lambda pid, sig: None)), \
-            mock.patch.object(server_mod, "_signal_group", group_signal):
+            mock.patch.object(server_mod, "os", SimpleNamespace(
+                name="posix", killpg=lambda pid, sig: None, getpid=lambda: 999 if cut_off else 1)), \
+            mock.patch.object(server_mod, "_signal_group", group_signal), \
+            mock.patch.object(server_mod, "_warn", warnings.append):  # the listing's own warning
         server_mod.stop_tree(proc, posix=True, exit_code=lambda p, posix: 0 if exited() else None,
                              kill=kill, pid_alive=lambda pid: pid in running(), warn=warnings.append,
                              sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0])
@@ -3237,7 +3946,7 @@ def test_ensure_up_passes_the_waitid_refusal_on_unchanged_and_uses_a_server_that
     settings = {"start": ["x"], "ready_timeout": 5}
     for name, answering, refused in (("down", False, True), ("already answering", True, False)):
         popen_calls, hooks = [], []
-        server = server_mod.EscalationServer(answers=lambda url: answering, port_open=lambda url: False,
+        server = server_mod.EscalationServer(answers=lambda url: _lists(answering, "big"), port_open=lambda url: False,
                                              register=hooks.append, log_path=_SCRATCH / "ensure-up" / "server.log")
         with _fake_launch_world("posix", False, "freebsd14", False, popen_calls):
             if refused:
@@ -3401,7 +4110,8 @@ def test_stop_tree_still_kills_the_group_and_reaps_last_when_the_launchers_exit_
 def test_escalation_server_sends_no_http_request_after_the_stop_when_nothing_listens():
     from agent_loop import server as server_mod
     asked, now = [], [0.0]
-    server = server_mod.EscalationServer(launch=None, stop=lambda proc: None, answers=lambda url: asked.append(url) or True,
+    server = server_mod.EscalationServer(launch=None, stop=lambda proc: None,
+                                         answers=lambda url: asked.append(url) or _lists(True, "m", "big"),
                                          port_open=lambda url: False,
                                          sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0])
     server.proc, server._base_url = _FakeProc(), "http://127.0.0.1:1/v1"
@@ -3416,9 +4126,26 @@ _POSIX_TABLE_ROWS = {
 }
 
 
+_OWN_PID, _PARENT_PID = 900001, 900002  # not the real ones: those could equal a PID that a fake table uses
+
+
+def _own_pid():
+    from agent_loop import server as server_mod
+    return mock.patch.object(server_mod.os, "getpid", lambda: _OWN_PID)
+
+
 def _fake_ps(text):
     from agent_loop import server as server_mod
-    return (mock.patch.object(server_mod, "Path", lambda p: pathlib.Path("/no-such-proc-dir/self/stat")),
+
+    @contextlib.contextmanager
+    def no_proc():
+        with _own_pid(), mock.patch.object(server_mod, "Path", lambda p: pathlib.Path("/no-such-proc-dir/self/stat")):
+            yield
+    # a complete table holds this process, so its row is added (an empty table stays empty); for a table cut off,
+    # patch `subprocess.run` directly
+    if text.strip():
+        text += f"{_OWN_PID} {_OWN_PID} S\n"
+    return (no_proc(),
             mock.patch.object(server_mod.subprocess, "run",
                               lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout=text, stderr="")))
 
@@ -3461,7 +4188,8 @@ def test_the_process_table_is_read_from_a_ps_that_takes_the_rest_of_a_column_arg
     when = "Mon Jan  5 10:00:00 2026"
     rows = [{"pid": "1", "ppid": "0", "pgid": "1", "stat": "Ss", "lstart": when},
             {"pid": "100", "ppid": "1", "pgid": "100", "stat": "Z", "lstart": when},
-            {"pid": "200", "ppid": "100", "pgid": "100", "stat": "S", "lstart": when}]
+            {"pid": "200", "ppid": "100", "pgid": "100", "stat": "S", "lstart": when},
+            {"pid": str(_OWN_PID), "ppid": "1", "pgid": "1", "stat": "S", "lstart": when}]
     patch_path, _ = _fake_ps("")
 
     def run(argv, **kwargs):
@@ -3475,7 +4203,8 @@ def test_the_process_table_is_read_from_a_ps_that_takes_the_rest_of_a_column_arg
         return subprocess.CompletedProcess(argv, 0, stdout=out, stderr="")
     with patch_path, mock.patch.object(server_mod.subprocess, "run", run):
         read = server_mod._posix_group_table(), server_mod._posix_descendants(100)
-    assert read == ({1: (1, False), 100: (100, True), 200: (100, False)}, {200: when}), read
+    assert read == ({1: (1, False), 100: (100, True), 200: (100, False), _OWN_PID: (1, False)},
+                    {200: when}), read
 
 
 def test_a_ps_that_prints_nothing_gives_an_unreadable_process_table_not_an_empty_one():
@@ -3486,6 +4215,110 @@ def test_a_ps_that_prints_nothing_gives_an_unreadable_process_table_not_an_empty
     with patch_path, patch_run:
         read = server_mod._posix_group_table(), server_mod._posix_descendants(100)
     assert read == (None, None), read
+
+
+def test_a_table_without_this_process_is_unreadable_for_the_group_and_warned_about_for_the_listing():
+    from agent_loop import server as server_mod
+    own, parent = _OWN_PID, _PARENT_PID
+    others = {10: 1, 11: 10, parent: 1}  # the parent's PID must not stand in for our own
+    for held in (False, True):
+        pids = {**others, own: parent} if held else others
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            for rel, text in [("proc/self/stat", "")] + [
+                    (f"proc/{p}/stat", f"{p} (x) S {up} 7 " + " ".join(map(str, range(6, 30))))
+                    for p, up in pids.items()]:
+                (root / rel).parent.mkdir(parents=True, exist_ok=True)
+                (root / rel).write_text(text)
+            proc_route = mock.patch.object(server_mod, "Path",
+                                           lambda *p: root.joinpath(*(part.lstrip("/") for part in p)))
+            warned = []
+            with _own_pid(), proc_route, mock.patch.object(server_mod, "_warn", warned.append):
+                group, listed = server_mod._posix_group_table(), server_mod._posix_descendants(10)
+        assert (group is not None and own in group) if held else group is None, ("proc", held, group)
+        assert listed == {11: "22"} and len(warned) == (not held), ("proc", held, listed, warned)
+        out = "".join(f"{p} {up} S\n" for p, up in pids.items())
+        no_proc = mock.patch.object(server_mod, "Path", lambda *p: pathlib.Path("/no-such-proc-dir/self/stat"))
+        warned = []
+        with _own_pid(), no_proc, mock.patch.object(server_mod, "_warn", warned.append), \
+                mock.patch.object(server_mod.subprocess, "run",
+                                  lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout=out, stderr="")):
+            group, listed = server_mod._posix_group_table(), server_mod._posix_descendants(10)
+        assert (group is not None and own in group) if held else group is None, ("ps", held, group)
+        assert listed == {11: "S"} and len(warned) == (not held), ("ps", held, listed, warned)
+
+
+def test_a_group_table_cut_off_before_a_live_member_does_not_count_the_group_as_gone():
+    from agent_loop import server as server_mod
+    proc, now, sent = _UnreapedProc(), [0.0], []
+
+    def killpg(pgid, sig):
+        if "reap" in proc.log:
+            raise ProcessLookupError
+    no_proc = mock.patch.object(server_mod, "Path", lambda *p: pathlib.Path("/no-such-proc-dir/self/stat"))
+    cut = lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout="10 10 Z\n", stderr="")
+    with _own_pid(), no_proc, mock.patch.object(server_mod.subprocess, "run", cut), \
+            mock.patch.object(server_mod.os, "killpg", killpg, create=True), \
+            mock.patch.object(server_mod, "_signal_group", lambda p, sig: sent.append(sig)):
+        server_mod.stop_tree(proc, posix=True, exit_code=lambda p, posix: 0,
+                             sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0])
+    assert sent == [server_mod.signal.SIGTERM, server_mod._SIGKILL], sent
+
+
+def test_a_stop_over_a_table_without_this_process_still_kills_what_it_lists_and_warns_once():
+    for cut_off in (False, True):
+        _, kills, alive, warnings, _ = _stop_over_a_fake_ps(1, 0.2, None, cut_off=cut_off)
+        assert not alive and len(kills) == 2, (cut_off, kills, alive)
+        if cut_off:
+            assert len(warnings) == 1 and "may be incomplete" in warnings[0], warnings
+        else:
+            assert not warnings, warnings
+
+
+def test_a_start_time_cut_off_at_the_end_of_ps_output_is_unreadable_not_another_one():
+    _, kills, alive, warnings, _ = _stop_over_a_fake_ps(1, 0.2, None, cut_look=True)
+    assert not alive, (kills, alive, warnings)
+
+
+def test_a_ps_output_cut_inside_its_last_line_hides_no_member_and_lists_no_stranger():
+    """This process is PID 1, the launcher 100 (exited once SIGTERM went to its group). Each case is one cut."""
+    from agent_loop import server as server_mod
+    when = "Mon Jan  5 10:00:00 2026"
+    head = f"1 0 {when}\n100 1 {when}\n"
+    zombie = "1 1 S\n100 100 Z\n"
+    term, kill = server_mod.signal.SIGTERM, server_mod._SIGKILL
+    #  name, group output, listing output, group result, listing, signals to processes, to the group, warnings
+    for name, groups, listing, alive, listed, signals, to_group, warnings in [
+            ("in the group number", zombie + "900000 10", head, None, {}, [], [term, kill], 0),
+            ("before the state column", zombie + "900000 100", head, None, {}, [], [term, kill], 0),
+            ("in the parent number", zombie, head + "900000 100", False, {}, [], [term], 1),
+            ("in the start time at the listing read", zombie, head + "900000 100 Mon Jan  5 10:0", False,
+             {900000: None}, [(900000, term)], [term], 1)]:
+        proc, now, sent, got, warned = _UnreapedProc(), [0.0], [], [], []
+        proc.pid = 100
+
+        def run(argv, **kwargs):
+            return subprocess.CompletedProcess(argv, 0, stdout=groups if "pgid=" in argv else listing, stderr="")
+
+        def killpg(pgid, sig):
+            if "reap" in proc.log:
+                raise ProcessLookupError
+        with mock.patch.object(server_mod, "Path", lambda *p: pathlib.Path("/no-such-proc-dir/self/stat")), \
+                mock.patch.object(server_mod.subprocess, "run", run), \
+                mock.patch.object(server_mod, "os",
+                                  SimpleNamespace(name="posix", killpg=killpg, getpid=lambda: 1)), \
+                mock.patch.object(server_mod, "_signal_group", lambda p, sig: sent.append(sig)), \
+                mock.patch.object(server_mod, "_warn", warned.append):
+            assert server_mod._group_alive(100) is alive, name
+            assert server_mod._posix_descendants(100) == listed, name
+            warned.clear()
+            server_mod.stop_tree(proc, posix=True, exit_code=lambda p, posix: 0 if sent else None,
+                                 pid_alive=lambda pid: (pid, term) not in got, kill=lambda *a: got.append(a),
+                                 warn=warned.append, sleep=lambda s: now.__setitem__(0, now[0] + s),
+                                 clock=lambda: now[0])
+        assert got == signals, (name, got)
+        assert sent == to_group, (name, sent)
+        assert len(warned) == warnings and all("may be incomplete" in w for w in warned), (name, warned)
 
 
 def test_the_group_check_ignores_a_zombie_leader_and_counts_a_live_member():
@@ -3833,7 +4666,7 @@ def test_escalation_server_waits_until_silent_after_stopping_an_exited_launcher_
     ports = iter([True, False, False, False])
     server = server_mod.EscalationServer(
         launch=lambda argv, log: events.append("launch") or _FakeProc(), stop=lambda p: events.append("stop"),
-        answers=lambda url: events.append("answers") or next(answers),
+        answers=lambda url: events.append("answers") or _lists(next(answers), "big"),
         port_open=lambda url: events.append("port") or next(ports),
         sleep=lambda s: None, clock=lambda: 0.0, register=lambda f: None)
     server.proc = _FakeProc(code=0)
@@ -4223,6 +5056,8 @@ def test_apply_blocks_places_an_unlabelled_python_block_only_when_its_file_is_ce
     none = "no file blocks found"
     # name: (original files, reply, start of the error)
     refused = {
+        "bash block before": (two, _fenced("bash", "pytest") + NL + good, none),
+        "bash block between": (two, good + _fenced("bash", "pytest") + NL + _fenced("python", cut), none),
         "syntax error": (calc, _fenced("python", *_BOTH, "def ("), none),
         "null byte": (calc, _fenced("python", *_BOTH, "x = 1\0"), none),
         "lone surrogate": (calc, _fenced("python", *_BOTH, "x = '\ud800'"), none),
@@ -6429,7 +7264,7 @@ def test_escalation_that_ends_in_time_keeps_its_time_even_when_the_server_stop_c
         now = [100.0]
         launched, stopped = [], []
         server = _escalation_server_for_deadline(launched, stopped, now)  # the server and the deadline share one clock
-        server._answers = lambda url: bool(launched)
+        server._answers = lambda url: _lists(launched, "m")
         server._stop = lambda proc: (stopped.append(proc), now.__setitem__(0, now[0] + 1.1))
         with mock.patch.object(deadline, "_clock", lambda: now[0]), deadline.until(200):
             server.ensure_up("openai:m@http://127.0.0.1:1/v1", {"start": ["x"], "ready_timeout": 30})
@@ -7280,14 +8115,16 @@ class _Client:
 
 
 @contextlib.contextmanager
-def _dashboard(root):
+def _dashboard(root, timeout=HANG_GUARD):
+    """A running dashboard. Its limit for a request is not the shipped one, so a slow machine does not fail a test."""
     import threading
     from agent_loop import dashboard
     server = dashboard.Dashboard(root, port=0, token="testtoken")
     thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
     thread.start()
     try:
-        yield _Client(server)
+        with mock.patch.object(dashboard._Handler, "timeout", timeout):
+            yield _Client(server)
     finally:
         server.shutdown()
         server.server_close()
@@ -9063,6 +9900,61 @@ def test_the_shipped_experiment_files_change_only_what_they_say():
         "the bigger-escalation patch is the Qwen 3.6 escalation, with no model options"
 
 
+def test_parse_blocks_keeps_the_exact_fence_rules():
+    parse, f = workspace.parse_blocks, "`" * 3
+    assert parse(f"{f}a.py\n{f}") == [("a.py", "")], "a closing line may directly follow the opener"
+    assert parse(f"{f} a.py \r\nx\r\n{f} \t\nmore") == [("a.py", "x\r\n")]
+    assert parse(f"{f}a.py\nx\n{f}\r\n") == [], "a closing fence followed by CR LF does not close"
+    assert parse(f"{f}a.py\nx\n{f}\r\ny\n{f}") == [("a.py", f"x\n{f}\r\ny\n")]
+    assert parse(f"{f}a.py\n{f}b.py\ny\n{f}") == [("a.py", f"{f}b.py\ny\n")], "an opener inside a body is body text"
+    two = f"{f}a.py\n1\n{f}\n{f}b.py\n2\n{f}"
+    assert parse(two) == [("a.py", "1\n"), ("b.py", "2\n")]
+    assert parse(f"{f}a.py\n{f}\nz\n{f}") == [("a.py", "")], "matching goes on after the closing line"
+    assert parse(f"x {f}a.py\n{f}") == [] and parse(f"\r{f}a.py\n{f}") == [], "a fence starts a line"
+    assert parse("") == [] and parse(None) == []
+
+
+def test_strip_think_pairs_each_tag_with_the_next_closing_tag():
+    strip = agent_nodes.strip_think
+    assert strip("a<think><think>b</think>c") == "ac", "a nested opening tag is part of the reasoning"
+    assert strip("<think><think>b</think>c</think>d") == "d"
+    assert strip("a</think>b<think>c</think>d") == "bd"
+    assert strip("<think>a</think>b<think>c") == "b"
+    assert strip("x<Think>y</tHINK>z") == "xz"
+
+
+def test_fence_and_tag_pairing_searches_once_per_pair_not_once_per_opener():
+    calls = []
+
+    class Counting:
+        def __init__(self, pattern):
+            self.pattern = pattern
+
+        def search(self, *args):
+            calls.append("search")
+            return self.pattern.search(*args)
+
+        def finditer(self, *args):
+            calls.append("finditer")
+            return self.pattern.finditer(*args)
+
+    opener, closer = Counting(workspace._OPENER), Counting(workspace._CLOSER)
+    def pairs(text):  # capped, so a pairing that yields the same pair forever fails here
+        return list(itertools.islice(workspace.match_pairs(opener, closer, text), 10))
+
+    assert pairs("```a\n" * 10_000) == []
+    assert calls == ["finditer", "search"], calls[:5]
+    calls.clear()
+    assert len(pairs("```a\n```\n" * 3 + "```a\n" * 100)) == 3
+    assert calls == ["finditer"] + ["search"] * 4, calls
+
+
+def test_pairing_takes_the_first_closer_after_the_opener_ends():
+    import re
+    pairs = itertools.islice(workspace.match_pairs(re.compile("ab"), re.compile("b"), "abxb ab b"), 10)
+    assert [(o.start(), c.start()) for o, c in pairs] == [(0, 3), (5, 8)]
+
+
 def test_strip_think_removes_reasoning_but_nothing_else():
     strip = agent_nodes.strip_think
     assert strip("plain answer") == "plain answer"
@@ -9733,7 +10625,7 @@ def test_dashboard_api_trace_after_edge_cases():
         assert status == 200 and body["total"] == 2, (status, body)
 
 
-def _raw_post(c, headers, body=b"", send_body_after=0.0, wait=10, path="/api/wrong"):
+def _raw_post(c, headers, body=b"", send_body_after=0.0, wait=HANG_GUARD, path="/api/wrong"):
     """Send a POST by hand, headers first. `headers` is a dict, or a list of (name, value) pairs so
     a test can send one name twice. Returns (status line, body-sent-ok) or the error name."""
     import socket, time
@@ -9770,7 +10662,7 @@ def test_dashboard_post_never_reads_a_body_longer_than_the_limit():
     not make the server wait for (and buffer) gigabytes. Fails on a server that reads `length` bytes."""
     import pathlib, tempfile
     with _dashboard(pathlib.Path(tempfile.mkdtemp())) as c:
-        data = _raw_post(c, {"Content-Length": str(10 ** 10)}, wait=10)  # no cookie, no body ever sent
+        data = _raw_post(c, {"Content-Length": str(10 ** 10)})  # no cookie, no body ever sent
         assert b" 405 " in data.split(b"\r\n", 1)[0], data[:80]
 
 
@@ -9778,17 +10670,18 @@ def test_dashboard_post_gives_up_on_a_client_that_stalls_before_its_body():
     """A client that promises a body and never sends it must be dropped, not hold a thread forever."""
     import pathlib, tempfile
     from agent_loop import dashboard
-    assert 0 < dashboard._Handler.timeout <= 30, "the handler must have a socket timeout"
+    assert dashboard._Handler.timeout == 10, "the shipped limit, which the README names"
     seen, real_post = [], dashboard._Handler.do_POST
 
     def do_post(self):  # only the body read is cut short: a slow client still gets its headers in
         seen.append(self.connection.gettimeout())
-        self.connection.settimeout(0.5)
+        self.reader.end = self.reader.clock() + 0.5
         real_post(self)
-    with mock.patch.object(dashboard._Handler, "do_POST", do_post), _dashboard(pathlib.Path(tempfile.mkdtemp())) as c:
-        data = _raw_post(c, {"Content-Length": "34"}, wait=HANG_GUARD)  # sends the headers, then nothing
+    with mock.patch.object(dashboard._Handler, "do_POST", do_post), \
+            _dashboard(pathlib.Path(tempfile.mkdtemp())) as c:
+        data = _raw_post(c, {"Content-Length": "34"})  # sends the headers, then nothing
         assert data == b"", data[:80]  # closed without an answer
-    assert seen == [dashboard._Handler.timeout], seen  # the handler's own timeout was on the socket
+    assert seen == [HANG_GUARD], seen  # the handler's own timeout was on the socket
 
 
 def test_dashboard_post_with_two_different_content_lengths_gets_400():
@@ -9830,11 +10723,11 @@ def test_dashboard_post_with_two_different_content_lengths_and_no_body_still_get
     with mock.patch.object(dashboard, "_drain", short_drain), \
             mock.patch.object(dashboard._Handler, "finish", finish), \
             _dashboard(pathlib.Path(tempfile.mkdtemp())) as c:
-        data = _raw_post(c, [("Content-Length", "2"), ("Content-Length", "34")], wait=HANG_GUARD)
+        data = _raw_post(c, [("Content-Length", "2"), ("Content-Length", "34")])
         assert b" 400 " in data.split(b"\r\n", 1)[0], data[:80]
         # only keeps a failing test from hanging; it is not a timing check
         assert ended.wait(HANG_GUARD), "the handler did not end after the drain's time was up"
-    assert totals == [dashboard._Handler.timeout], totals  # the handler gives the drain its own timeout
+    assert totals == [HANG_GUARD], totals  # the handler gives the drain its own timeout
 
 
 def test_the_drain_after_a_refused_post_stops_at_eof_the_byte_limit_the_deadline_or_an_error():
@@ -9860,6 +10753,170 @@ def test_the_drain_after_a_refused_post_stops_at_eof_the_byte_limit_the_deadline
         assert all(n <= limit for n in asked), (name, asked)  # never asks past the limit
         if name == "the byte limit exactly":
             assert asked == [10, 6, 2], asked  # each read asks only for what is left under the limit
+
+
+def test_the_request_reader_gives_each_read_only_the_time_left_and_restores_the_write_timeout():
+    from agent_loop import dashboard
+    now, set_to = [0.0], []
+
+    class Sock:
+        def settimeout(self, value):
+            set_to.append(value)
+
+        def recv_into(self, buffer):  # one byte, one second
+            now[0] += 1.0
+            buffer[0] = ord("x")
+            return 1
+    reader = io.BufferedReader(dashboard._DeadlineReader(Sock(), 10.0, lambda: now[0]))
+    try:
+        got = reader.read(100)
+    except TimeoutError:
+        got = None
+    assert got is None and now[0] == 10.0, (got, now)
+    # before each read the time left, after it the full figure again, which is what writing the answer uses
+    assert set_to == [v for left in range(10, 0, -1) for v in (float(left), 10.0)], set_to
+
+
+@contextlib.contextmanager
+def _watched_dashboard(timeout=HANG_GUARD, **handler):
+    """A dashboard whose `ended` event is set when a handler is done; `errors` holds what socketserver would print."""
+    import threading
+    from agent_loop import dashboard
+    ended, errors, real_close = threading.Event(), [], dashboard.Dashboard.shutdown_request
+
+    def close(self, request):  # runs after handle_error, so `errors` is complete once `ended` is set
+        try:
+            real_close(self, request)
+        finally:
+            ended.set()
+    with mock.patch.multiple(dashboard._Handler, **handler) if handler else contextlib.nullcontext(), \
+            mock.patch.object(dashboard.Dashboard, "shutdown_request", close), \
+            mock.patch.object(dashboard.Dashboard, "handle_error", lambda *a: errors.append(sys.exc_info()[1])), \
+            _dashboard(pathlib.Path(tempfile.mkdtemp()), timeout) as c:
+        yield c, ended, errors
+
+
+def test_a_request_that_trickles_in_is_dropped_at_the_total_deadline_in_any_part():
+    import socket
+    for part, start in [("request line", b""), ("header lines", b"GET / HTTP/1.0\r\nX-Slow: "),
+                        ("body", b"POST /api/owner_reply HTTP/1.0\r\nContent-Length: 4000\r\n\r\n")]:
+        with _watched_dashboard(timeout=0.5) as (c, ended, errors), \
+                socket.create_connection(("127.0.0.1", c.server.port), timeout=HANG_GUARD) as sock:
+            sock.sendall(start)
+            for sent in range(600):  # a byte at a time, each well inside the limit; the count only stops a failing test
+                if ended.wait(0.05):
+                    break
+                try:
+                    sock.sendall(b"a")
+                except OSError:  # the server has closed
+                    break
+            assert ended.wait(0 if sent == 599 else HANG_GUARD), f"a trickled {part} still holds the thread"
+            try:
+                answer = sock.recv(100)
+            except OSError:  # a reset: our last bytes reached a closed socket
+                answer = b""
+            assert answer == b"" and not errors, (part, answer, errors)
+
+
+def test_a_request_sent_in_several_pieces_in_time_is_answered():
+    import socket
+    from agent_loop import dashboard
+    body = b'{"id":"nothing","nonce":"y","text":"z"}'
+    with mock.patch.object(dashboard, "POST_INTERVAL", 0), \
+            _watched_dashboard() as (c, ended, errors), \
+            socket.create_connection(("127.0.0.1", c.server.port), timeout=HANG_GUARD) as sock:
+        host = f"127.0.0.1:{c.server.port}"
+        head = (f"POST /api/owner_reply HTTP/1.0\r\nHost: {host}\r\nOrigin: http://{host}\r\n"
+                f"Cookie: dash=testtoken\r\nX-CSRF: {c.server.csrf}\r\nContent-Type: application/json\r\n"
+                f"Content-Length: {len(body)}\r\n\r\n").encode("ascii")
+        for piece in (head[:7], head[7:60], head[60:], body[:5], body[5:20], body[20:]):
+            sock.sendall(piece)
+            ended.wait(0.05)  # lets the server read the pieces one by one
+        data = b"".join(iter(lambda: sock.recv(4096), b""))
+        assert b" 404 " in data.split(b"\r\n", 1)[0] and not errors, (data[:80], errors)
+
+
+def _reset(sock):
+    """Close with a reset instead of a normal end."""
+    import socket, struct
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("HH" if os.name == "nt" else "ii", 1, 0))
+    sock.close()
+
+
+def test_a_client_that_resets_at_any_point_of_its_request_is_dropped_quietly():
+    import socket
+    for part, sent in [("request line", b"GET / HT"), ("header lines", b"GET / HTTP/1.0\r\nX-Half: a"),
+                       ("body", b"POST /api/owner_reply HTTP/1.0\r\nContent-Length: 40\r\n\r\nhalf")]:
+        with _watched_dashboard() as (c, ended, errors):
+            sock = socket.create_connection(("127.0.0.1", c.server.port), timeout=HANG_GUARD)
+            sock.sendall(sent)
+            ended.wait(0.2)  # the server gets as far as that part
+            _reset(sock)
+            assert ended.wait(HANG_GUARD) and not errors, (part, errors)
+
+
+def test_a_client_that_resets_before_the_answer_is_written_is_dropped_quietly():
+    import select, socket, threading
+    from agent_loop import dashboard
+    reading, gone, real_get = threading.Event(), threading.Event(), dashboard._Handler.do_GET
+
+    def do_get(self):
+        reading.set()
+        gone.wait(HANG_GUARD)
+        select.select([self.connection], [], [], HANG_GUARD)  # until the reset has arrived
+        real_get(self)
+    with _watched_dashboard(do_GET=do_get) as (c, ended, errors):
+        sock = socket.create_connection(("127.0.0.1", c.server.port), timeout=HANG_GUARD)
+        sock.sendall(b"GET / HTTP/1.0\r\n\r\n")
+        assert reading.wait(HANG_GUARD)
+        _reset(sock)
+        gone.set()
+        assert ended.wait(HANG_GUARD) and not errors, errors
+
+
+def test_a_bug_in_a_dashboard_handler_is_still_reported():
+    import socket
+
+    def broken(self):
+        raise ZeroDivisionError("a bug")
+    with _watched_dashboard(_host_ok=broken) as (c, ended, errors), \
+            socket.create_connection(("127.0.0.1", c.server.port), timeout=HANG_GUARD) as sock:
+        sock.sendall(b"GET / HTTP/1.0\r\n\r\n")
+        assert ended.wait(HANG_GUARD) and [type(e) for e in errors] == [ZeroDivisionError], errors
+
+
+def test_a_client_gone_as_eprototype_is_quiet_and_any_other_os_error_is_still_reported():
+    import errno, socket
+    for code, reported in [(errno.EPROTOTYPE, 0), (errno.EIO, 1)]:
+        def send(*args):
+            raise OSError(code, "faked write error")
+        with _watched_dashboard(_send=send) as (c, ended, errors), \
+                socket.create_connection(("127.0.0.1", c.server.port), timeout=HANG_GUARD) as sock:
+            sock.sendall(b"GET / HTTP/1.0\r\n\r\n")
+            assert ended.wait(HANG_GUARD) and [e.errno for e in errors] == [code] * reported, (code, errors)
+
+
+def test_the_drain_still_has_its_own_time_when_the_request_used_up_its_own():
+    import socket
+    from agent_loop import dashboard
+    now, got, real_drain = [0.0], [], dashboard._drain
+
+    def late_drain(read1, set_timeout, clock, total_timeout, limit):
+        now[0] = 2.0 * HANG_GUARD  # the request's deadline is long past
+
+        def read(n):
+            got.append(read1(n))
+            return got[-1]
+        real_drain(read, set_timeout, clock, total_timeout, limit)
+    with mock.patch.object(dashboard, "_drain", late_drain), \
+            _watched_dashboard(clock=staticmethod(lambda: now[0])) as (c, ended, errors), \
+            socket.create_connection(("127.0.0.1", c.server.port), timeout=HANG_GUARD) as sock:
+        sock.sendall(b"POST /x HTTP/1.0\r\nContent-Length: 2\r\nContent-Length: 34\r\n\r\n")
+        assert b" 400 " in sock.recv(4096).split(b"\r\n", 1)[0]
+        sock.sendall(b"late body")
+        sock.shutdown(socket.SHUT_WR)
+        assert ended.wait(HANG_GUARD) and not errors, errors
+    assert b"".join(got) == b"late body", got
 
 
 def test_owner_reply_without_a_usable_content_length_still_gets_411():
@@ -10067,6 +11124,29 @@ def test_openai_client_does_not_retry_on_its_own():
         httpd.server_close()
 
 
+def test_openai_client_asks_the_same_path_whatever_slashes_end_the_address():
+    try:
+        import langchain_openai  # noqa: F401  (optional package, from requirements-openai.txt)
+    except ImportError as exc:
+        if os.environ.get("AGENT_LOOP_REQUIRE_OPENAI") == "1":
+            raise AssertionError("langchain-openai must be installed when AGENT_LOOP_REQUIRE_OPENAI=1") from exc
+        raise unittest.SkipTest("langchain-openai not installed")
+    import httpx
+    from agent_loop import config, deadline
+    asked = []
+
+    def answer(request):
+        asked.append(request.url.path)
+        return httpx.Response(200, json={
+            "id": "x", "object": "chat.completion", "created": 1, "model": "m",
+            "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "hi"}}]})
+    for slashes in ("", "/", "//"):
+        asked.clear()
+        with mock.patch.object(deadline, "DeadlineTransport", lambda: httpx.MockTransport(answer)):
+            assert config.make_llm("openai:m@http://127.0.0.1:9/v1" + slashes).invoke("p").content == "hi", slashes
+        assert asked == ["/v1/chat/completions"], (slashes, asked)
+
+
 def test_openai_client_passes_a_deadline_cut_on_unwrapped():
     """A cut can come a moment before the deadline, while expired() is still False, so evals counts it as a
     timeout by its type alone: the client must raise AttemptTimeout as it is, not wrapped in an openai error."""
@@ -10153,12 +11233,13 @@ def test_unreachable_servers_names_each_openai_server_that_does_not_answer():
                   "reviewer": f"openai:r@{up.url}", "escalation": f"openai:big@{loading.url}"}
         start = {"start": ["x.bat"], "ready_timeout": 5}
         # no start command: both roles on the loading server are named, the one that answers and Ollama are not
-        assert evals.unreachable_servers(models, None) == [f"worker at {loading.url}", f"escalation at {loading.url}"]
+        assert evals.unreachable_servers(models, None) == (
+            [f"worker at {loading.url}", f"escalation at {loading.url}"], [])
         # a start command covers the escalation role only: the worker's server must already be up
-        assert evals.unreachable_servers(models, start) == [f"worker at {loading.url}"]
+        assert evals.unreachable_servers(models, start) == ([f"worker at {loading.url}"], [])
         # nothing to ask when no role uses openai:
-        assert evals.unreachable_servers({"lead": "ollama:a", "escalation": "ollama:b"}, None) == []
-        assert evals.unreachable_servers({"escalation": f"openai:big@{up.url}"}, None) == []
+        assert evals.unreachable_servers({"lead": "ollama:a", "escalation": "ollama:b"}, None) == ([], [])
+        assert evals.unreachable_servers({"escalation": f"openai:big@{up.url}"}, None) == ([], [])
     finally:
         up.close()
         loading.close()
@@ -10170,7 +11251,7 @@ def test_preflight_stops_before_a_run_when_an_openai_server_is_down():
 
     def unreachable(models, settings):
         asked.append((dict(models), settings))
-        return ["worker at http://127.0.0.1:9/v1", "escalation at http://127.0.0.1:8080/v1"]
+        return ["worker at http://127.0.0.1:9/v1", "escalation at http://127.0.0.1:8080/v1"], ["reviewer has another"]
 
     models = {"lead": "ollama:gemma3:4b", "worker": "ollama:qwen2.5-coder:7b",
               "reviewer": "ollama:qwen2.5-coder:7b", "escalation": "openai:big@http://127.0.0.1:8080/v1"}
@@ -10184,9 +11265,10 @@ def test_preflight_stops_before_a_run_when_an_openai_server_is_down():
         except SystemExit as exc:
             assert "worker at http://127.0.0.1:9/v1" in str(exc) and "escalation at http://127.0.0.1:8080/v1" in str(exc), exc  # each one
             assert "AGENT_LOOP_CONFIG=experiments/control.yaml" in str(exc), exc  # it names the Ollama-only way out
+            assert "another model: reviewer has another" in str(exc), exc  # both kinds in one message
             assert "\\" not in str(exc), exc  # bash would drop an unquoted backslash from the path
         assert asked == [(models, settings)], asked  # it asks about the configured roles and start setting
-        with mock.patch.object(evals, "unreachable_servers", lambda m, s: []):
+        with mock.patch.object(evals, "unreachable_servers", lambda m, s: ([], [])):
             evals.preflight()  # all up: passes
 
 
@@ -10464,7 +11546,7 @@ def _escalation_server_for_deadline(launched, stopped, srv_now, answers=False):
         return _FakeProc()
 
     return server_mod.EscalationServer(
-        launch=launch, stop=lambda proc: stopped.append(proc), answers=lambda url: answers,
+        launch=launch, stop=lambda proc: stopped.append(proc), answers=lambda url: _lists(answers, "m"),
         port_open=lambda url: False, sleep=lambda s: srv_now.__setitem__(0, srv_now[0] + s),
         clock=lambda: srv_now[0], register=lambda f: None, log_path=_SCRATCH / "escalation-server.log")
 
@@ -10555,7 +11637,7 @@ def test_escalation_server_started_in_an_attempt_is_stopped_when_the_deadline_pa
     assert len(launched) == 1 and len(stopped) == 1 and server.proc is None, (launched, stopped, server.proc)
     # a later attempt can start it again
     server._launch = lambda argv, log: (launched.append(argv), _FakeProc())[1]
-    server._answers = lambda url: len(launched) >= 2
+    server._answers = lambda url: _lists(len(launched) >= 2, "m")
     server.ensure_up("openai:m@http://127.0.0.1:1/v1", spec)
     assert len(launched) == 2 and server.proc is not None
     server.shutdown()
@@ -10605,7 +11687,7 @@ def test_escalation_server_holds_its_stop_reserve_from_launch_until_its_stop_is_
     launched, stopped = [], []
     up = [False]
     server = _escalation_server_for_deadline(launched, stopped, [0.0])
-    server._answers = lambda url: up[0]
+    server._answers = lambda url: _lists(up[0], "m")
     server._launch = lambda argv, log: (launched.append(argv), up.__setitem__(0, True), _FakeProc())[2]
     with mock.patch.object(deadline, "_clock", lambda: now[0]), deadline.until(200):
         server.ensure_up("openai:m@http://127.0.0.1:1/v1", {"start": ["x"], "ready_timeout": 30})
@@ -10621,7 +11703,7 @@ def test_escalation_server_releases_its_reserve_when_its_stop_raises():
     launched, stopped = [], []
     up = [False]
     server = _escalation_server_for_deadline(launched, stopped, [0.0])
-    server._answers = lambda url: up[0]
+    server._answers = lambda url: _lists(up[0], "m")
     server._launch = lambda argv, log: (launched.append(argv), up.__setitem__(0, True), _FakeProc())[2]
 
     def bad_stop(proc):
@@ -10646,7 +11728,7 @@ def test_escalation_server_keeps_one_reserve_after_relaunching_a_died_server():
     launched, stopped = [], []
     up = [False]
     server = _escalation_server_for_deadline(launched, stopped, [0.0])
-    server._answers = lambda url: up[0]
+    server._answers = lambda url: _lists(up[0], "m")
     server._launch = lambda argv, log: (launched.append(argv), up.__setitem__(0, True), _FakeProc())[2]
     with mock.patch.object(deadline, "_clock", lambda: now[0]), deadline.until(200):
         server.ensure_up("openai:m@http://127.0.0.1:1/v1", {"start": ["x"], "ready_timeout": 30})
@@ -10688,7 +11770,7 @@ def test_escalation_server_is_launched_only_when_more_than_its_stop_reserve_is_l
         launched, stopped = [], []
         up = [False]
         server = _escalation_server_for_deadline(launched, stopped, [0.0])
-        server._answers = lambda url: up[0]
+        server._answers = lambda url: _lists(up[0], "m")
         server._launch = lambda argv, log: (launched.append(argv), up.__setitem__(0, True), _FakeProc())[2]
         with mock.patch.object(deadline, "_clock", lambda: now[0]), deadline.until(100 + reserve + extra):
             try:
@@ -10732,7 +11814,7 @@ def test_escalation_server_left_up_by_an_earlier_block_gets_its_stop_reserve_bac
         server = _escalation_server_for_deadline(launched, stopped, now)  # the server and the deadline share one clock
 
         def answers(url):
-            return bool(launched) and server.proc is not None and server.proc.code is None
+            return _lists(launched and server.proc is not None and server.proc.code is None, "m")
 
         def stop(proc):
             stopped.append((proc, deadline.remaining()))
@@ -11560,7 +12642,7 @@ def test_quick_local_requests_get_at_most_the_time_left_and_their_own_limit_past
         for at, want in ((None, [3, 5]), (101, [1, 1]), (160, [3, 5]), (100, [3]), (90, [3])):
             seen.clear()
             with deadline.until(at):
-                assert server_mod.answers("http://127.0.0.1:1/v1") is False
+                assert server_mod.answers("http://127.0.0.1:1/v1") is None
                 assert config.unload_ollama_models() == []
             assert seen == want, (at, seen)
 
@@ -11830,7 +12912,7 @@ def _four_checks():
         except SystemExit as exc:
             assert "Ollama is not reachable" in str(exc) and "ReadTimeout" in str(exc), exc
             return "not reachable"
-    return (("answers", lambda: server_mod.answers("http://127.0.0.1:1/v1"), True, False),
+    return (("answers", lambda: bool(server_mod.answers("http://127.0.0.1:1/v1")), True, False),
             ("unload", config.unload_ollama_models, ["gemma3:4b", "qwen2.5-coder:7b", "qwen3:8b"], []),
             ("gpu", gpu, [], "off gpu error"),
             ("preflight", preflight, None, "not reachable"))
@@ -11873,7 +12955,7 @@ def test_gpu_check_in_pieces_cut_by_the_attempt_is_a_timeout_not_off_gpu():
 def test_answers_past_the_attempt_deadline_still_asks_with_its_three_seconds():
     from agent_loop import deadline, server as server_mod
     with _fake_net(_FakeNet()) as net, deadline.until(90):
-        assert server_mod.answers("http://127.0.0.1:1/v1") is True
+        assert bool(server_mod.answers("http://127.0.0.1:1/v1")) is True
     assert net.calls[0] == ("connect", 3), net.calls
 
 

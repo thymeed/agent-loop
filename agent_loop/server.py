@@ -26,18 +26,70 @@ class InfrastructureError(RuntimeError):
 
 
 def base_url_of(spec: str) -> str:
-    """The address in 'openai:<model>@<base url>'."""
-    return spec.partition(":")[2].rpartition("@")[2]
+    """The address in 'openai:<model>@<base url>', without trailing slashes: paths are added to it."""
+    return spec.partition(":")[2].rpartition("@")[2].rstrip("/")
 
 
-def answers(base_url: str) -> bool:
-    """True when the server lists its models (HTTP 200 on <base url>/models)."""
+class WrongModelError(InfrastructureError):
+    """The server does not serve the model the config names. Every attempt would meet it, so the whole eval stops."""
+
+
+class Listing:
+    """A /models reply with HTTP 200: the ids of the text models it lists, None when the list cannot be read."""
+
+    def __init__(self, ids: list[str] | None):
+        self.ids = ids
+
+    @property
+    def nothing_loaded(self) -> bool:
+        """A list that was read and names no text model, as PolyStrata's after its engine crashed."""
+        return self.ids == []
+
+
+def _writes_text(entry: dict) -> bool:
+    """False only for an entry that declares its output modalities without text, such as an image model."""
+    architecture = entry.get("architecture")
+    outputs = architecture.get("output_modalities") if isinstance(architecture, dict) else None
+    return not isinstance(outputs, list) or "text" in outputs
+
+
+def _listed_ids(response: httpx.Response) -> list[str] | None:
+    try:  # {"object": "list", "data": [{"id": "...", "architecture": {"output_modalities": ["text"]}}]}
+        data = response.json()["data"]
+    except (ValueError, KeyError, TypeError, RecursionError):
+        return None
+    if not isinstance(data, list):
+        return None
+    entries = [e for e in data if isinstance(e, dict) and isinstance(e.get("id"), str)]
+    ids = [e["id"] for e in entries if _writes_text(e)]
+    return ids if ids or len(entries) == len(data) else None  # an entry without an id could be the model
+
+
+def wrong_model(reply: Listing, role: str, spec: str) -> str:
+    """Why the server that gave `reply` cannot serve `role`'s `spec`; "" when it lists the model."""
+    model = spec.partition(":")[2].rpartition("@")[0]
+    if model in (reply.ids or []):
+        return ""
+    if reply.ids:
+        names = ", ".join(repr(i[:80]) for i in reply.ids[:5]) + (", ..." if len(reply.ids) > 5 else "")
+        found = f"it lists {names}"
+    else:
+        found = "its model list could not be read"
+    # the advice comes before the names: an eval report keeps only the start of the message
+    return (f"the server at {base_url_of(spec)} does not serve the configured model {model!r}. "
+            f"Stop it if it was already running with another model, or make the server's start command and the "
+            f"`{role}:` line match; {found}")
+
+
+def answers(base_url: str) -> Listing | None:
+    """None until the server answers HTTP 200 on <base url>/models, then the models it lists."""
     try:
         # trust_env=False: the server is on this machine, no proxy from the environment may see this.
         with httpx.Client(transport=deadline.LimitTransport(), trust_env=False) as client:
-            return client.get(f"{base_url}/models", timeout=deadline.quick(3)).status_code == 200
+            response = client.get(f"{base_url}/models", timeout=deadline.quick(3))
+            return Listing(_listed_ids(response)) if response.status_code == 200 else None
     except httpx.HTTPError:
-        return False
+        return None
 
 
 def _load_kernel32():
@@ -194,8 +246,10 @@ def _ps_timeout() -> float:
 
 
 def _posix_group_table() -> dict[int, tuple[int, bool]] | None:
-    """Every process as {pid: (process group, is a zombie)}; None when it cannot be read or comes back empty, since
-    a real table holds at least this process."""
+    """Every process as {pid: (process group, is a zombie)}; None when it cannot be read, or was visibly cut off: it
+    does not hold this process, as a complete table does, or `ps`'s last line has no newline. A member missing from a
+    cut-off table would count as gone. The cut that cannot be seen is a `ps` output that ends exactly between two lines
+    after this process's own row: it is taken as it is, so the processes missing from it count as gone."""
     table: dict[int, tuple[int, bool]] = {}
     try:
         if Path("/proc/self/stat").exists():
@@ -213,14 +267,15 @@ def _posix_group_table() -> dict[int, tuple[int, bool]] | None:
             # one -o per column: POSIX lets ps read the rest of an -o argument after "=" as header text
             out = subprocess.run(["ps", "-A", "-o", "pid=", "-o", "pgid=", "-o", "stat="], capture_output=True,
                                  text=True, errors="replace", timeout=timeout)
-            if out.returncode != 0:
+            # without its newline the last line was cut off, perhaps inside its group number
+            if out.returncode != 0 or not out.stdout.endswith("\n"):
                 return None
             for line in out.stdout.splitlines():
                 fields = line.split()
                 table[int(fields[0])] = (int(fields[1]), len(fields) > 2 and fields[2].startswith("Z"))
     except (OSError, subprocess.TimeoutExpired, ValueError, IndexError):
         return None
-    return table or None
+    return table if os.getpid() in table else None
 
 
 def _group_alive(pgid: int) -> bool | None:
@@ -315,10 +370,17 @@ def _exit_code(proc, posix: bool | None = None) -> int | None:
     return -status if code in (_CLD_KILLED, _CLD_DUMPED) else status
 
 
-def _posix_process_table() -> dict[int, tuple[int, str | None]] | None:
-    """Every process as {pid: (parent, start time)}, from one read; None when it cannot be read or comes back empty,
-    since a real table holds at least this process. A start time is None when unreadable."""
+def _posix_process_table() -> tuple[dict[int, tuple[int, str | None]], bool] | None:
+    """Every process as {pid: (parent, start time)}, from one read, and whether that table is whole; None when it
+    cannot be read or comes back empty, since a real table holds at least this process. A start time is None when
+    unreadable.
+
+    It is not whole when it was visibly cut off: it does not hold this process, or `ps`'s last line has no newline.
+    Its rows are still returned, except a last line that may end inside the parent number; one that goes on past it
+    gets the start time None. The cut that cannot be seen is a `ps` output that ends exactly between two lines after
+    this process's own row: it counts as whole."""
     table: dict[int, tuple[int, str | None]] = {}
+    ended = True  # a /proc entry is read on its own, so there is no last line to cut
     try:
         if Path("/proc/self/stat").exists():
             for entry in Path("/proc").iterdir():
@@ -336,21 +398,34 @@ def _posix_process_table() -> dict[int, tuple[int, str | None]] | None:
                                  text=True, errors="replace", timeout=timeout)
             if out.returncode != 0:
                 return None
-            for line in out.stdout.splitlines():
+            for line in out.stdout.splitlines(keepends=True):
+                ended = line.endswith("\n")
+                # without its newline the line was cut off; with no third column, maybe inside the parent number
+                if not ended and len(line.split(None, 2)) < 3:
+                    continue
                 child, parent, *when = line.split(None, 2)
-                table[int(child)] = (int(parent), when[0].strip() if when else None)
+                # a part of a start time would read as another process's
+                table[int(child)] = (int(parent), when[0].strip() if when and ended else None)
     except (OSError, subprocess.TimeoutExpired, ValueError):
         return None
-    return table or None
+    return (table, ended and os.getpid() in table) if table else None
 
 
 def _posix_descendants(pid: int) -> dict[int, str | None] | None:
     """The processes `pid` started, and theirs, as {pid: start time}, from the parent links; None when they cannot
     be read. Each start time (None when unreadable) comes from the same read as the parent link, so it is that
-    process's own also when its PID is reused right after; it is written as `_posix_start_times` gives it."""
-    table = _posix_process_table()
-    if table is None:
+    process's own also when its PID is reused right after; it is written as `_posix_start_times` gives it.
+
+    From a table that is not whole (see `_posix_process_table`), what it holds is still listed, and it is warned that
+    the list may be incomplete. The cut that cannot be seen is a `ps` output that ends exactly between two lines after
+    this process's own row: a process missing from it is missed without a warning."""
+    read = _posix_process_table()
+    if read is None:
         return None
+    table, whole = read
+    if not whole:
+        _warn("the list of the escalation server's processes may be incomplete, so a process of it may still be "
+              "running")
     found, todo = [], [pid]
     while todo:
         current = todo.pop()
@@ -365,7 +440,8 @@ def _posix_start_times(pids) -> dict[int, str | None]:
     process table; None for one that cannot be read. No pids, no read."""
     if not pids:
         return {}
-    table = _posix_process_table() or {}
+    read = _posix_process_table()
+    table = read[0] if read else {}
     return {p: table[p][1] if p in table else None for p in pids}
 
 
@@ -499,7 +575,10 @@ def stop_tree(proc, *, jobs=_JOBS, group_alive=_group_alive,
     A listed process that still runs and got no SIGKILL because a look at its start time failed gets another look, and
     SIGKILL if it matches, on each round of the later waits: all of them when the grace ended without the launcher's
     exit, else only the last one. The warning is for those that still run and got no SIGKILL because their start time
-    could not be read."""
+    could not be read.
+
+    When the table the descendants are listed from was cut off (it lacks this process, or its last `ps` line has no
+    newline), those it holds are still stopped, and one warning says the list may be incomplete."""
     stop_end = clock() + STOP_BUDGET
     global _ps_until, _ps_clock
     old_ps_until, old_ps_clock = _ps_until, _ps_clock
@@ -675,17 +754,40 @@ class EscalationServer:
         self._hold = None
         self.start_seconds = None  # seconds from the last launch until it answered or the start failed; evals resets it for each attempt
 
-    def ensure_up(self, spec: str, settings: dict | None) -> None:
-        """Make sure the server in `spec` answers before a call; start it if `settings` say how."""
-        if not settings:
-            return
+    def check_served(self, role: str, spec: str, answered: bool = False) -> bool:
+        """Ask the server of `spec` once. True when it lists `role`'s model. False when it has nothing loaded before
+        a call, which loads the model: the caller asks again with `answered`, and then only True will do. A list still
+        empty by then is no evidence of a wrong model: a plain InfrastructureError, not WrongModelError. Anything else
+        raises. Nothing is started or stopped."""
         base_url = base_url_of(spec)
         _require_loopback(base_url, spec)
+        cut = deadline.quick(3) < 3  # the attempt ends the ask early, maybe a moment before its clock gets there
+        reply = None if deadline.expired() else self._answers(base_url)  # past the deadline nothing is asked
+        if not reply:
+            deadline.check()
+            message = f"the server did not answer {base_url}/models with HTTP 200, so its model cannot be checked"
+            raise deadline.AttemptTimeout(message) if cut else InfrastructureError(message)
+        if reply.nothing_loaded:
+            if not answered:
+                return False
+            raise InfrastructureError(f"{base_url}/models lists no text model after the answer, so the model that "
+                                      "answered cannot be confirmed; the answer was thrown away")
+        if problem := wrong_model(reply, role, spec):
+            raise WrongModelError(problem)
+        return True
+
+    def ensure_up(self, spec: str, settings: dict | None) -> bool:
+        """Make sure the server in `spec` answers before a call, with its model or nothing loaded; start it if
+        `settings` say how. True when it listed the model, as `check_served`."""
+        base_url = base_url_of(spec)
+        _require_loopback(base_url, spec)
+        if not settings:  # nothing to start or wait for
+            return self.check_served("escalation", spec)
         if self.proc is not None and not deadline.holding(self._hold):  # its reserve is not held in this block
             self._release_hold()  # one set aside for this block must not come back after it
             self._hold = deadline.hold(SERVER_STOP_RESERVE)  # so its stop is paid for inside this attempt too
-        if not deadline.expired() and self._answers(base_url):  # past the deadline nothing is asked
-            return
+        if (confirmed := self._ready(base_url, spec)) is not None:
+            return confirmed
         self._base_url = base_url
         if self.proc is not None and _exit_code(self.proc) is not None:  # it died: stop what it left behind first
             old, self.proc = self.proc, None
@@ -722,12 +824,29 @@ class EscalationServer:
             except deadline.AttemptTimeout:
                 self.shutdown()  # the deadline passed during the launch: stop the server this object started
                 raise
-            self._wait_ready(base_url, timeout, cut=timeout < settings["ready_timeout"])
+            return self._wait_ready(base_url, spec, timeout, cut=timeout < settings["ready_timeout"])
         finally:
             if launched_at is not None:
                 self.start_seconds = round(self._clock() - launched_at, 1)
 
-    def _wait_ready(self, base_url: str, timeout: float, cut: bool = False) -> None:
+    def _ready(self, base_url: str, spec: str) -> bool | None:
+        """None until the server answers. True when it lists the model of `spec`, False when it has nothing loaded.
+        One that lists something else is stopped, if this object started it, and raises WrongModelError: waiting
+        longer would not change its model."""
+        if deadline.expired():  # past the deadline nothing is asked
+            return None
+        reply = self._answers(base_url)
+        if not reply:
+            return None
+        if reply.nothing_loaded:
+            return False
+        problem = wrong_model(reply, "escalation", spec)
+        if problem:
+            self.shutdown()
+            raise WrongModelError(problem)
+        return True
+
+    def _wait_ready(self, base_url: str, spec: str, timeout: float, cut: bool = False) -> bool:
         end = self._clock() + timeout
         while True:
             code = _exit_code(self.proc)
@@ -736,8 +855,8 @@ class EscalationServer:
                 self.shutdown()  # the launcher may have left the server running: stop what it left
                 raise InfrastructureError(f"the escalation server exited with code {code} before it answered "
                                           f"(output: {self._log_path})")
-            if not deadline.expired() and self._answers(base_url):  # past the deadline its 3 s would eat the reserve
-                return
+            if (confirmed := self._ready(base_url, spec)) is not None:
+                return confirmed
             if self._clock() >= end:
                 self.shutdown()
                 message = f"the escalation server did not answer within {timeout:g} s (output: {self._log_path})"

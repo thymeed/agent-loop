@@ -11,7 +11,9 @@ other request with GET only, sends no CORS headers, and serves a page whose CSP 
 scripts. Everything a model wrote is data in JSON and shown as text, never as HTML.
 """
 import argparse
+import errno
 import hmac
+import io
 import json
 import os
 import re
@@ -165,6 +167,29 @@ def _drain(read1, set_timeout, clock, total_timeout: float, limit: int) -> None:
         pass
 
 
+class _DeadlineReader(io.RawIOBase):
+    """Reads a request from `sock` within `total` seconds in all, counted from now. Each read waits only for the time
+    left, so a client that trickles bytes cannot hold the thread past that. After each read the socket's timeout is
+    `total` again, so the answer is written with the full figure and not with what is left."""
+
+    def __init__(self, sock, total: float, clock):
+        self.sock, self.total, self.clock = sock, total, clock
+        self.end = clock() + total
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer) -> int:
+        remaining = self.end - self.clock()
+        if remaining <= 0:
+            raise TimeoutError("the request did not arrive in time")
+        self.sock.settimeout(remaining)
+        try:
+            return self.sock.recv_into(buffer)
+        finally:
+            self.sock.settimeout(self.total)
+
+
 def _content_length(raw: str) -> int | None:
     """A Content-Length that is only ASCII digits (spaces and tabs around it are allowed by HTTP);
     int() alone also takes '+10', '1_0' and non-ASCII digits."""
@@ -271,7 +296,27 @@ class _Handler(BaseHTTPRequestHandler):
     server: Dashboard
     server_version = "agent-loop-dashboard"
     sys_version = ""
-    timeout = 10  # seconds a client may stall mid-request; the body is read before anyone is logged in
+    # Seconds to receive a whole request, from the connection to the last body byte (all of it is read before anyone is
+    # logged in), and the longest that one write of the answer may take.
+    timeout = 10
+    clock = staticmethod(time.monotonic)
+
+    def setup(self):
+        super().setup()
+        # One request per connection (HTTP/1.0, no keep-alive), so one deadline for the connection covers it.
+        self.rfile.close()
+        self.reader = _DeadlineReader(self.connection, self.timeout, self.clock)
+        self.rfile = io.BufferedReader(self.reader)
+
+    def handle_one_request(self):
+        try:
+            super().handle_one_request()
+        except OSError as exc:
+            # The client left, mid-request or mid-answer; anything else is ours and gets reported. EPROTOTYPE is from
+            # macOS's behavior, not seen here: writing to a socket that is being torn down can fail with it.
+            if not isinstance(exc, ConnectionError) and exc.errno != errno.EPROTOTYPE:
+                raise
+            self.close_connection = True
 
     def log_message(self, *args):  # request lines can carry the login token; log nothing
         pass
@@ -351,7 +396,7 @@ class _Handler(BaseHTTPRequestHandler):
         # body differently (request smuggling), so the body's end is unknown and the connection
         # cannot be reused. The same value repeated is allowed by HTTP and is read as usual.
         # The 400 goes out first, then we half-close and discard what the client still sends (at most
-        # MAX_POST_BYTES, until EOF or `timeout` seconds in all): closing with that body unread would reset
+        # MAX_POST_BYTES, until EOF or `timeout` more seconds in all): closing with that body unread would reset
         # the connection and the client would lose the 400. This is a best effort: a body well over
         # MAX_POST_BYTES, or one that arrives later than the time allows, can still reset the connection
         # and cost the client the 400.
@@ -362,14 +407,15 @@ class _Handler(BaseHTTPRequestHandler):
             try:
                 self.wfile.flush()
                 self.connection.shutdown(socket.SHUT_WR)
-                _drain(self.rfile.read1, self.connection.settimeout, time.monotonic, self.timeout, MAX_POST_BYTES)
+                # from the socket itself: the drain has its own time, not what is left of the request's
+                _drain(self.connection.recv, self.connection.settimeout, time.monotonic, self.timeout, MAX_POST_BYTES)
             except OSError:  # the client left
                 pass
             return
         length = _content_length(self.headers.get("Content-Length", ""))
         try:
             body = self.rfile.read(length) if length is not None and 0 < length <= MAX_POST_BYTES else b""
-        except OSError:  # the client stalled or left before sending what it promised
+        except OSError:  # the client left, or did not send what it promised before the request's deadline
             self.close_connection = True
             return
         if urlsplit(self.path).path != "/api/owner_reply":

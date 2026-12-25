@@ -29,8 +29,8 @@ MAX_BLOCKS = 20             # files the worker may write per lap
 MAX_FILE_BYTES = 100_000    # one written file
 
 # ```path/to/file.py  (fence info string is the path)  ...content...  ```
-_BLOCK = re.compile(r"^```[ \t]*(?P<path>[^\s`]+)[ \t]*\r?\n(?P<body>.*?)^```[ \t]*$",
-                    re.DOTALL | re.MULTILINE)
+_OPENER = re.compile(r"^```[ \t]*(?P<path>[^\s`]+)[ \t]*\r?\n", re.MULTILINE)
+_CLOSER = re.compile(r"^```[ \t]*$", re.MULTILINE)
 # Info strings that are a language, not a path: they carry no file name.
 _LANGUAGES = {"python", "py", "text", "txt", "bash", "sh", "shell", "diff", "yaml", "json",
               "toml", "markdown", "md", "console", "output"}
@@ -260,14 +260,33 @@ class Applied:
     skipped: list[str] = field(default_factory=list)  # edits to protected files, ignored
 
 
+def match_pairs(opener: re.Pattern, closer: re.Pattern, text: str):
+    """(opening match, closing match) pairs, as `opener.*?closer` would match them over and over, in one pass.
+    For patterns whose closers cannot overlap and whose opener can end in only one place, as here.
+
+    A lazy `.*?` reads to the end of the text from every opener that has no closer, which is quadratic in a
+    runaway reply, and no deadline can cut a regex short."""
+    closers = closer.finditer(text)
+    end = next(closers, None)
+    pos = 0
+    while start := opener.search(text, pos):
+        while end and end.start() < start.end():
+            end = next(closers, None)
+        if not end:
+            return  # so no later opener has a closer either
+        yield start, end
+        pos = end.end()
+
+
 def parse_blocks(reply: str) -> list[tuple[str, str]]:
     """(path, content) for each fenced block whose info string is a file path."""
+    reply = reply or ""
     blocks = []
-    for m in _BLOCK.finditer(reply or ""):
-        path = m["path"].strip()
+    for start, end in match_pairs(_OPENER, _CLOSER, reply):
+        path = start["path"].strip()
         if path.lower() in _LANGUAGES:
             continue
-        blocks.append((path, m["body"]))
+        blocks.append((path, reply[start.end():end.start()]))
     return blocks
 
 
@@ -322,15 +341,14 @@ def _place_blocks(original: Path, root: Path, reply: str, protected) -> tuple[li
     A block belongs to a file when it has every top-level name of that file in `original`, and a file without
     functions or classes takes only a block without them. All or nothing: any doubt returns no blocks, with
     an error only for the count and size limits."""
-    bodies = []
-
-    def take(m):
-        if m["path"].lower() in ("python", "py"):
-            bodies.append(m["body"])
-            return ""
-        return m[0]
-
-    rest = _BLOCK.sub(take, reply or "")
+    reply = reply or ""
+    bodies, kept, pos = [], [], 0
+    for start, end in match_pairs(_OPENER, _CLOSER, reply):
+        if start["path"].lower() in ("python", "py"):
+            bodies.append(reply[start.end():end.start()])
+            kept.append(reply[pos:start.start()])
+            pos = end.end()
+    rest = "".join(kept) + reply[pos:]  # the reply without the python blocks
     if len(bodies) > MAX_BLOCKS:
         return [], f"{len(bodies)} files in one reply; the limit is {MAX_BLOCKS}"
     if any(len(body.encode("utf-8", errors="replace")) > MAX_FILE_BYTES for body in bodies):

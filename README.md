@@ -38,7 +38,7 @@ Needs Ollama (with the models above pulled) and Docker running.
 `qwen4-35b-a3b-ud-q3_k_xl` on PolyStrata at `127.0.0.1:8080` through the `openai:` provider, so
 PolyStrata must be running with that model, and the extra package below must be installed
 (`requirements-openai.txt`; without it the loop stops at start-up and says so). Without PolyStrata
-`loop.py` runs, but an attempt that reaches the escalation fails at that call; `evals.py` stops
+`loop.py` runs, but stops when an attempt reaches the escalation, before the call; `evals.py` stops
 before the first attempt and names the server (see "Starting the server on demand" for starting it
 automatically). To go back to Qwen 3.6, set `escalation:` in `config.yaml` to
 `openai:qwen3.6-35b-a3b-ud-q3_k_m@http://127.0.0.1:8080/v1` and have PolyStrata serve that model. If
@@ -98,13 +98,14 @@ read, and that is still running at the end, is reported on stderr. A process gro
 wait gets SIGKILL too, whether or not the launcher has exited. Zombies of the group do not count as members when
 waiting.
 
-If the process table (`/proc` or `ps`) cannot be read, an exited launcher cannot be told from a running member, so the
-group gets SIGKILL and the launcher is reaped right after it, during the stop: as soon as the wait for the group finds
-the table unreadable, or at the end of the 10-second grace period after SIGTERM when the launcher's exit was not seen.
-The launcher is checked again before every group signal: one that something else reaped, before or during the stop,
-gets no further group signal, only a warning; if that is seen right after the launcher's processes are listed, none of
-them is signalled either. The group gets SIGKILL once; only when the table is lost after that SIGKILL does it get a
-second one right before the launcher is reaped.
+If the process table (`/proc` or `ps`) cannot be read, or the group check sees that it is cut off, an exited launcher
+cannot be told from a running member, so the group gets SIGKILL and the launcher is reaped right after it, during the
+stop: as soon as the wait for the group finds the table unreadable, or at the end of the 10-second grace period after
+SIGTERM when the launcher's exit was not seen. The launcher is checked again before every group signal: one that
+something else reaped, before or during the stop, gets no further group signal, only a warning; if that is seen right
+after the launcher's processes are listed, none of them is signalled either. The group gets SIGKILL once; only when the
+table is lost after that SIGKILL does it get a second one right before the launcher is reaped. A cut-off list of the
+launcher's processes is still used, and warned about on stderr.
 
 Stopping the processes takes at most 20 s on every platform, `ps` calls included (each may take up to 10 s, cut to what is
 left of the 20 s, and none runs once they are spent; no pause runs past the 20 s); the wait until nothing listens at the
@@ -134,11 +135,27 @@ escalation_server:
 ```
 
 The command must start the model that `escalation:` names, so change the two together. This also holds when an
-experiment patch sets `escalation:`, as `caps` and `reflect` do. The loop checks only that the server answers, not
-which model it serves. With another model loaded, the server can refuse the request, and the escalation fails, or it
-can answer with that other model while the report names the configured one. PolyStrata does that when Qwen 3.6 is
-loaded and the loop asks for Qwen 4. Start it with `--strict-model`: it then refuses a name that is not the loaded
-model or one of its aliases.
+experiment patch sets `escalation:`, as `caps` and `reflect` do.
+
+**The model is checked.** Before every call to an `openai:` model, whatever the role, the loop looks for the configured
+model name among the ids in the server's `<address>/models` reply, also for a server that was already up, and again
+before a retry. Only an exact match counts. If the list names other models only, or cannot be read, the run ends with a
+`WrongModelError` (an `InfrastructureError`) and that call is not made. An entry that declares output modalities without
+`text`, such as an image model, does not count as a model here. A list with no model in it means nothing is loaded
+(PolyStrata's after its engine crashed): the call goes out, and the list is asked again after the answer. The answer is
+used only if the list then names the model; otherwise it is thrown away. If the list then names other models only, or
+cannot be read, the run ends with the same `WrongModelError`. If it still has no model in it (the engine stopped again
+right after the answer), that is an `InfrastructureError`, not a wrong model: an eval records that attempt as `error`
+and goes on. A server that does not answer `<address>/models` with HTTP 200 ends the run with an `InfrastructureError`,
+since its model cannot be checked (in an eval that attempt is an `error`, or a `timeout` when less than 3 s of it were
+left). The one exception is the first call of an escalation with `escalation_server` set: the loop starts the server
+then, but not before a retry. A server the loop started is stopped; one you started is left running. On a
+`WrongModelError`, `evals.py` saves the report so far, without the attempt that was running, and stops the whole eval,
+since every later attempt would meet the same server.
+
+Start PolyStrata with `--strict-model` as well. Without it, PolyStrata answers a request for Qwen 4 with Qwen 3.6 and
+no error when Qwen 3.6 is loaded. With it, the server itself refuses a name that is not the loaded model or one of its
+aliases.
 
 **Stopping when Ollama falls back to the CPU.** Set `ollama_gpu_only: true` (off by default; a machine setting,
 so `config.local.yaml` is a good place) and, after every call to an `ollama:` model, the loop asks this machine's
@@ -149,9 +166,10 @@ the model that just answered not in the list).
 running, and stops the whole eval.
 
 Before the first attempt, `evals.py` asks every `openai:` server in the config for `<address>/models`
-and stops, naming each one that does not answer with HTTP 200. The escalation server is not asked
-when `escalation_server` is set, since the loop starts it on demand; a server for any other role
-must already be up.
+and stops, naming each one that does not answer with HTTP 200 and each one whose list cannot be read or names other
+models only (a list with no model in it passes here; the check at each call covers it).
+The escalation server is not asked when `escalation_server` is set, since the loop starts it on demand and checks
+its model then; a server for any other role must already be up.
 
 ## Run
 
@@ -556,6 +574,9 @@ It is read-only with one exception, the owner reply:
 - Listens on `127.0.0.1` only (no option to change that); the port cannot be shared with
   another program; every request needs the random per-launch token; unexpected `Host`
   headers are refused; no CORS headers are ever sent.
+- A request has 10 seconds in all to arrive, from the connection to the last byte of its body, so a
+  client that sends it a few bytes at a time is dropped, logged in or not. One
+  with conflicting `Content-Length` headers gets up to 10 more seconds after its 400.
 - The page makes no outside requests, loads no outside code, has a strict content-security
   policy (no inline script or style), and shows model output as plain text. Tests fail if the
   page code uses `innerHTML` and similar, references a remote address, or has more than the

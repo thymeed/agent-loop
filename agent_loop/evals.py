@@ -55,7 +55,7 @@ def run_attempt(name: str, spec, attempt: int, stamp: str, out_dir: Path,
                     protected=spec.protected, resume_with="stop",
                     thread=f"{stamp}-{name}-{attempt}", runs_dir=out_dir,
                     timings=timings, max_tokens=max_tokens)
-        except OffGpuError:  # not one broken attempt: every later one would crawl on the CPU too
+        except (OffGpuError, server.WrongModelError):  # not one broken attempt: every later one would meet it too
             raise
         except Exception as exc:  # one broken attempt (Ollama hiccup, Docker down) must not lose the rest
             timed_out = isinstance(exc, deadline.AttemptTimeout) or deadline.expired()
@@ -155,7 +155,7 @@ def run_eval(task_files: list[str], attempts: int, label: str, *, out_root: Path
                 progress(f"stopped: {report['stopped']}")
     except KeyboardInterrupt:
         progress("interrupted: the report so far is saved")
-    except OffGpuError as exc:
+    except (OffGpuError, server.WrongModelError) as exc:
         report["stopped"] = _scrub(str(exc))[:300]
         save_report(report, report_path)
         progress(f"stopped: {report['stopped']}; the report so far is saved")
@@ -241,19 +241,23 @@ def missing_models(config_models: dict[str, str], tags: dict) -> list[str]:
     return sorted(m for m in wanted if m not in have)
 
 
-def unreachable_servers(config_models: dict[str, str], escalation_server: dict | None) -> list[str]:
-    """`role at address` for each openai: server in the config that does not answer.
+def unreachable_servers(config_models: dict[str, str], escalation_server: dict | None) -> tuple[list[str], list[str]]:
+    """Two lists for the openai: servers in the config: `role at address` for each that does not answer, and what is
+    wrong with each that answers without its role's model.
 
     The escalation server is left out when `escalation_server` says how to start it: the loop starts it
     on demand. Every other role has no such start, so its server must already be up."""
-    down = []
+    down, wrong = [], []
     for role, spec in config_models.items():
         if spec.partition(":")[0] != "openai" or (role == "escalation" and escalation_server):
             continue
         address = server.base_url_of(spec)
-        if not server.answers(address):
+        reply = server.answers(address)
+        if not reply:
             down.append(f"{role} at {address}")
-    return down
+        elif not reply.nothing_loaded and (problem := server.wrong_model(reply, role, spec)):
+            wrong.append(problem)
+    return down, wrong
 
 
 def preflight() -> None:
@@ -271,11 +275,16 @@ def preflight() -> None:
     if missing:
         raise SystemExit("models not pulled: " + ", ".join(missing)
                          + "  (ollama pull <name>, or edit the config)")
-    down = unreachable_servers(CONFIG["models"], CONFIG["escalation_server"])
+    down, wrong = unreachable_servers(CONFIG["models"], CONFIG["escalation_server"])
+    problems = []
     if down:
-        raise SystemExit("openai: server not answering: " + ", ".join(down)
-                         + "  (start it first; only the escalation server can start on demand, with escalation_server;"
-                         + " or use the Ollama-only escalation: AGENT_LOOP_CONFIG=experiments/control.yaml)")
+        problems.append("openai: server not answering: " + ", ".join(down)
+                        + "  (start it first; only the escalation server can start on demand, with escalation_server;"
+                        + " or use the Ollama-only escalation: AGENT_LOOP_CONFIG=experiments/control.yaml)")
+    if wrong:
+        problems.append("openai: server with another model: " + "; ".join(wrong))
+    if problems:
+        raise SystemExit("\n".join(problems))
 
 
 def config_line(cfg: dict) -> str:
